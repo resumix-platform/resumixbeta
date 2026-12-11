@@ -9,9 +9,11 @@
 import type { Db } from '../db/db.ts';
 import type { Config } from '../config.ts';
 import { randomId, hmacHex, safeEqual } from '../lib/crypto.ts';
+import { TEMPLATES, isApproved, type Category } from '../whatsapp/templates.ts';
 import { type Clock, HOUR, inQuietHours, istDayKey, quietHoursEnd, IST_OFFSET_MIN, MIN, DAY } from '../lib/time.ts';
 
-export type Category = 'authentication' | 'utility' | 'marketing' | 'service';
+export type { Category } from '../whatsapp/templates.ts';
+export { TEMPLATES } from '../whatsapp/templates.ts';
 
 /** Approximate Meta prices for India in paise, used for caps and the cost dashboard. */
 export const CATEGORY_COST_PAISE: Record<Category, number> = {
@@ -21,31 +23,31 @@ export const CATEGORY_COST_PAISE: Record<Category, number> = {
   service: 0,
 };
 
-/**
- * Templates Resumix needs approved in WhatsApp Manager before live sending. The text here is what
- * dry run shows; the approved wording lives with Meta. Submitting them is a step for Vinoth.
- */
-export const TEMPLATES: Record<string, { category: Category; text: (p: string[]) => string }> = {
-  resumix_login_otp: { category: 'authentication', text: ([code]) => `${code} is your Resumix sign-in code. It expires in 10 minutes. Do not share it.` },
-  resumix_application_received: { category: 'utility', text: ([name, job, org]) => `Vanakkam ${name}! Your application for ${job} at ${org} is in. We will tell you as soon as they reply.` },
-  resumix_shortlisted: { category: 'utility', text: ([name, job, link]) => `Good news ${name}, you are shortlisted for ${job}. Pick an interview time here: ${link}` },
-  resumix_interview_booked: { category: 'utility', text: ([job, when, place]) => `Your interview for ${job} is booked for ${when}. ${place}` },
-  resumix_interview_reminder: { category: 'utility', text: ([job, when]) => `Reminder: your interview for ${job} is at ${when}. Reply 1 to confirm or 2 to reschedule.` },
-  resumix_result: { category: 'utility', text: ([job, result]) => `Update on ${job}: ${result}. Thank you for interviewing with Resumix.` },
-  resumix_new_applicant: { category: 'utility', text: ([job, count]) => `${count} new applicant(s) for ${job}. Open Resumix to see their cards and AI scores.` },
-  resumix_job_alert: { category: 'marketing', text: ([job, city, pay]) => `New job near you: ${job} in ${city}, ${pay}. Reply APPLY to apply. Reply STOP to stop job alerts.` },
-};
+/** WhatsApp limits: 3 reply buttons of 20 characters; lists of up to 10 rows of 24 characters. */
+export type Button = { id: string; title: string };
+export type ListRow = { id: string; title: string; description?: string };
+export type List = { button: string; rows: ListRow[]; title?: string };
 
 export type OutMessage = {
   phone: string;
   accountId?: string | null;
-  /** 'reply' answers someone who wrote in the last 24 hours (free-form, no quiet hours). */
+  /** 'reply' is free-form and only allowed within 24 hours of the person's last message. */
   kind: 'reply' | 'template';
-  template?: keyof typeof TEMPLATES | string;
+  template?: string;
   params?: string[];
   body?: string;
-  buttons?: string[];
+  /** Reply buttons. A plain string gets an id from its position (b1, b2, b3). */
+  buttons?: (string | Button)[];
+  list?: List;
+  /** Payload for each quick-reply button of a template, so a tap routes back to the right record. */
+  buttonIds?: string[];
 };
+
+const WINDOW_MS = 24 * HOUR;
+
+export function normButtons(buttons: (string | Button)[] = []): Button[] {
+  return buttons.slice(0, 3).map((b, i) => (typeof b === 'string' ? { id: `b${i + 1}`, title: b } : b)).map((b) => ({ id: b.id.slice(0, 256), title: b.title.slice(0, 20) }));
+}
 
 export type MessageRow = {
   id: string;
@@ -83,18 +85,57 @@ export class WhatsApp {
     return !this.cfg.whatsapp.sendEnabled;
   }
 
+  /** True if the person wrote to us in the last 24 hours, so free-form replies are allowed. */
+  windowOpen(phone: string): boolean {
+    const at = this.db.get<{ at: number | null }>(`SELECT MAX(created_at) AS at FROM messages WHERE phone = ? AND direction = 'in'`, phone)?.at ?? 0;
+    return this.clock.now() - at < WINDOW_MS;
+  }
+
+  /**
+   * A transactional notice whose template Meta filed as marketing (results, finish your screen,
+   * low credits). Inside the 24-hour window it goes free-form, so no marketing consent is needed.
+   */
+  async sendNotice(m: OutMessage): Promise<MessageRow> {
+    const tpl = m.template ? TEMPLATES[m.template] : undefined;
+    if (m.kind === 'template' && tpl?.category === 'marketing' && this.windowOpen(m.phone)) {
+      const buttons = tpl.buttons.map((title, i) => ({ id: m.buttonIds?.[i] ?? `b${i + 1}`, title }));
+      return this.send({ phone: m.phone, accountId: m.accountId, kind: 'reply', template: m.template, body: tpl.text(m.params ?? []), buttons });
+    }
+    return this.send(m);
+  }
+
   /** Queue a message and deliver it now if it is due. */
   async send(m: OutMessage): Promise<MessageRow> {
     const now = this.clock.now();
-    const tpl = m.template ? TEMPLATES[m.template] : undefined;
-    if (m.kind === 'template' && !tpl) throw new Error(`unknown template ${m.template}`);
-    const category: Category = m.kind === 'reply' ? 'service' : tpl!.category;
-    const body = m.kind === 'reply' ? m.body ?? '' : tpl!.text(m.params ?? []);
+    let kind = m.kind;
+    let tpl = m.template ? TEMPLATES[m.template] : undefined;
+    if (kind === 'template' && !tpl) throw new Error(`unknown template ${m.template}`);
     let status = 'queued';
     let error: string | null = null;
     let sendAfter = now;
+    let buttons: Button[] = normButtons(m.buttons);
+    let body = kind === 'reply' ? m.body ?? '' : tpl!.text(m.params ?? []);
+    const open = this.windowOpen(m.phone);
 
-    if (category === 'marketing' && !this.hasConsent(m.accountId, 'marketing')) {
+    // A template Meta has not approved yet cannot be sent. Inside the 24-hour window we send the
+    // same words free-form with the same buttons; outside it the message is held.
+    if (kind === 'template' && !isApproved(m.template!, this.cfg.whatsapp.extraApproved)) {
+      if (open) {
+        kind = 'reply';
+        buttons = normButtons(tpl!.buttons.map((title, i) => ({ id: m.buttonIds?.[i] ?? `b${i + 1}`, title })));
+      } else {
+        status = 'held';
+        error = 'template_pending';
+      }
+    }
+    const category: Category = kind === 'reply' ? 'service' : tpl!.category;
+
+    if (status === 'held') {
+      // keep the hold reason
+    } else if (kind === 'reply' && !open) {
+      status = 'held';
+      error = 'outside_24h_window';
+    } else if (category === 'marketing' && !this.hasConsent(m.accountId, 'marketing')) {
       status = 'blocked';
       error = 'no_marketing_consent';
     } else if (category !== 'authentication' && this.sentLastHour(m.phone) >= this.cfg.caps.waMessagesPerHourPerAccount) {
@@ -104,7 +145,7 @@ export class WhatsApp {
       status = 'blocked';
       error = 'daily_spend_cap';
       this.onAlert('critical', `WhatsApp daily spend cap reached (₹${this.cfg.caps.waDailyPaiseCap / 100}). Sending stopped until tomorrow.`);
-    } else if (m.kind === 'template' && category !== 'authentication' && inQuietHours(now)) {
+    } else if (kind === 'template' && category !== 'authentication' && inQuietHours(now)) {
       sendAfter = quietHoursEnd(now);
     }
 
@@ -113,11 +154,11 @@ export class WhatsApp {
       phone: m.phone,
       account_id: m.accountId ?? null,
       direction: 'out',
-      kind: m.kind,
+      kind,
       template: m.template ?? null,
       category,
       body,
-      payload: JSON.stringify({ params: m.params ?? [], buttons: m.buttons ?? [] }),
+      payload: JSON.stringify({ params: m.params ?? [], buttons, list: m.list ?? null, buttonIds: m.buttonIds ?? [] }),
       wa_message_id: null,
       status,
       error,
@@ -153,34 +194,7 @@ export class WhatsApp {
     const w = this.cfg.whatsapp;
     const payload = JSON.parse(row.payload ?? '{}');
     const to = row.phone;
-    let body: any;
-    if (row.kind === 'template') {
-      body = {
-        messaging_product: 'whatsapp',
-        to,
-        type: 'template',
-        template: {
-          name: row.template,
-          language: { code: 'en' },
-          components: payload.params?.length
-            ? [{ type: 'body', parameters: payload.params.map((t: string) => ({ type: 'text', text: t })) }]
-            : [],
-        },
-      };
-    } else if (payload.buttons?.length) {
-      body = {
-        messaging_product: 'whatsapp',
-        to,
-        type: 'interactive',
-        interactive: {
-          type: 'button',
-          body: { text: row.body },
-          action: { buttons: payload.buttons.slice(0, 3).map((t: string, i: number) => ({ type: 'reply', reply: { id: `b${i + 1}`, title: t.slice(0, 20) } })) },
-        },
-      };
-    } else {
-      body = { messaging_product: 'whatsapp', to, type: 'text', text: { body: row.body } };
-    }
+    const body = buildPayload(row.kind, to, row.template, row.body ?? '', payload);
     try {
       const res = await this.fetchImpl(`https://graph.facebook.com/${w.graphVersion}/${w.phoneNumberId}/messages`, {
         method: 'POST',
@@ -248,6 +262,38 @@ export class WhatsApp {
   }
 }
 
+/** Graph API body for one message. Exported for tests and for a Vezly send driver later. */
+export function buildPayload(kind: string, to: string, template: string | null, text: string, p: { params?: string[]; buttons?: Button[]; list?: List | null; buttonIds?: string[] }): any {
+  if (kind === 'template') {
+    const components: any[] = [];
+    if (p.params?.length) components.push({ type: 'body', parameters: p.params.map((t) => ({ type: 'text', text: t })) });
+    (p.buttonIds ?? []).forEach((id, index) => {
+      if (id) components.push({ type: 'button', sub_type: 'quick_reply', index: String(index), parameters: [{ type: 'payload', payload: id }] });
+    });
+    return { messaging_product: 'whatsapp', to, type: 'template', template: { name: template, language: { code: 'en' }, components } };
+  }
+  if (p.list?.rows?.length) {
+    return {
+      messaging_product: 'whatsapp', to, type: 'interactive',
+      interactive: {
+        type: 'list',
+        body: { text: text.slice(0, 1024) },
+        action: {
+          button: p.list.button.slice(0, 20),
+          sections: [{ title: (p.list.title ?? 'Options').slice(0, 24), rows: p.list.rows.slice(0, 10).map((r) => ({ id: r.id.slice(0, 200), title: r.title.slice(0, 24), ...(r.description ? { description: r.description.slice(0, 72) } : {}) })) }],
+        },
+      },
+    };
+  }
+  if (p.buttons?.length) {
+    return {
+      messaging_product: 'whatsapp', to, type: 'interactive',
+      interactive: { type: 'button', body: { text: text.slice(0, 1024) }, action: { buttons: p.buttons.slice(0, 3).map((b) => ({ type: 'reply', reply: { id: b.id, title: b.title.slice(0, 20) } })) } },
+    };
+  }
+  return { messaging_product: 'whatsapp', to, type: 'text', text: { body: text } };
+}
+
 /** Meta signs webhook bodies with the app secret: X-Hub-Signature-256: sha256=<hex>. */
 export async function verifyMetaSignature(appSecret: string, rawBody: string, header: string | null): Promise<boolean> {
   if (!appSecret || !header?.startsWith('sha256=')) return false;
@@ -256,7 +302,7 @@ export async function verifyMetaSignature(appSecret: string, rawBody: string, he
 }
 
 export type Inbound =
-  | { type: 'message'; phone: string; id: string; name?: string; kind: 'text' | 'button' | 'document' | 'other'; text: string; mediaId?: string; mime?: string; filename?: string }
+  | { type: 'message'; phone: string; id: string; name?: string; kind: 'text' | 'button' | 'document' | 'other'; text: string; actionId?: string; mediaId?: string; mime?: string; filename?: string }
   | { type: 'status'; id: string; status: string };
 
 /** Flatten a Cloud API webhook body into messages and delivery statuses. */
@@ -270,9 +316,10 @@ export function parseWebhook(body: any): Inbound[] {
       for (const m of v.messages ?? []) {
         const base = { type: 'message' as const, phone: String(m.from), id: String(m.id), name: names[m.from] };
         if (m.type === 'text') out.push({ ...base, kind: 'text', text: m.text?.body ?? '' });
-        else if (m.type === 'interactive')
-          out.push({ ...base, kind: 'button', text: m.interactive?.button_reply?.title ?? m.interactive?.list_reply?.title ?? '' });
-        else if (m.type === 'button') out.push({ ...base, kind: 'button', text: m.button?.text ?? '' });
+        else if (m.type === 'interactive') {
+          const r = m.interactive?.button_reply ?? m.interactive?.list_reply ?? {};
+          out.push({ ...base, kind: 'button', text: r.title ?? '', actionId: r.id ? String(r.id) : undefined });
+        } else if (m.type === 'button') out.push({ ...base, kind: 'button', text: m.button?.text ?? '', actionId: m.button?.payload ? String(m.button.payload) : undefined });
         else if (m.type === 'document')
           out.push({ ...base, kind: 'document', text: m.document?.caption ?? '', mediaId: m.document?.id, mime: m.document?.mime_type, filename: m.document?.filename });
         else out.push({ ...base, kind: 'other', text: '' });

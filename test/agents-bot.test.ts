@@ -104,7 +104,7 @@ test('screener never sees protected attributes', () => {
 test('WhatsApp quiet hours hold proactive messages until 8 AM IST', async () => {
   const t = setup();
   t.clock.t = t.clock.t + 12 * 60 * MIN; // 10 PM IST
-  await t.svc.wa.send({ phone: '919877777777', kind: 'template', template: 'resumix_interview_reminder', params: ['Billing executive', '10:00 AM'] });
+  await t.svc.wa.send({ phone: '919877777777', kind: 'template', template: 'resumix_interview_booked', params: ['Priya Stores', 'Billing executive', '10:00 AM'] });
   const m = t.db.get<any>(`SELECT status, send_after FROM messages WHERE phone = '919877777777'`);
   assert.equal(m.status, 'queued');
   assert.ok(m.send_after > t.clock.t);

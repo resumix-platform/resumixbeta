@@ -147,7 +147,10 @@ export async function apply(svc: Services, a: Account, jobId: string, source = '
   svc.enqueue('screener', `screen:${id}`, { application_id: id });
   svc.enqueue('notifier', `new_applicants:${jobId}:${Math.floor(now / HOUR)}`, { job_id: jobId }, now + 10 * MIN);
   const name = parseJson<{ name?: string }>(card.fields, {}).name?.split(' ')[0] ?? 'there';
-  await svc.wa.send({ phone: a.phone, accountId: a.id, kind: 'template', template: 'resumix_application_received', params: [name, job.title, job.org_name] });
+  // No approved template for this; the bot already confirms applications made on WhatsApp.
+  if (source !== 'whatsapp' && svc.wa.windowOpen(a.phone)) {
+    await svc.wa.send({ phone: a.phone, accountId: a.id, kind: 'reply', body: `Vanakkam ${name}! Your application for ${job.title} at ${job.org_name} is in. We will tell you as soon as they reply.` });
+  }
   svc.track('applied', a.id, { job_id: jobId, source });
   return { application: svc.db.get<AppRow>('SELECT * FROM applications WHERE id = ?', id)!, already: false };
 }
@@ -228,7 +231,9 @@ export async function shortlist(svc: Services, a: Account, appId: string) {
   svc.db.run(`UPDATE applications SET status = 'shortlisted', updated_at = ? WHERE id = ?`, svc.clock.now(), app.id);
   const card = svc.db.get<CardRow>('SELECT * FROM cards WHERE id = ?', app.card_id)!;
   const name = parseJson<{ name?: string }>(card.fields, {}).name?.split(' ')[0] ?? 'there';
-  await svc.wa.send({ phone: app.candidate_phone, accountId: app.candidate_account_id, kind: 'template', template: 'resumix_shortlisted', params: [name, app.title, `${svc.cfg.baseUrl}/app#/book/${app.id}`] });
+  // No approved "shortlisted, pick a slot" template yet (proposed in the spec). Outside the 24-hour
+  // window this is held in the outbox so the admin panel shows it was not delivered.
+  await svc.wa.send({ phone: app.candidate_phone, accountId: app.candidate_account_id, kind: 'reply', body: `Good news ${name}, you are shortlisted for ${app.title}. Pick an interview time here: ${svc.cfg.baseUrl}/app#/book/${app.id}` });
   svc.track('shortlisted', a.id, { application_id: app.id });
   return { ok: true };
 }
@@ -237,7 +242,7 @@ export function reject(svc: Services, a: Account, appId: string) {
   const { app } = ownedApp(svc, a, appId);
   if (['hired', 'not_selected', 'withdrawn'].includes(app.status)) throw conflict('finished', 'This application is already closed');
   svc.db.run(`UPDATE applications SET status = 'not_selected', updated_at = ? WHERE id = ?`, svc.clock.now(), app.id);
-  svc.enqueue('notifier', `result:${app.id}`, { application_id: app.id, result: 'not selected this time' });
+  svc.enqueue('notifier', `result:${app.id}`, { application_id: app.id, outcome: 'not_selected' });
   return { ok: true };
 }
 
@@ -268,14 +273,30 @@ export function listSlots(svc: Services, jobId: string, includeFull = false) {
   ).map((s: any) => ({ ...s, label: fmtIst(s.starts_at) }));
 }
 
+type BookableApp = AppRow & { title: string; org_id: string; org_name: string; interview_type: string; org_area: string | null; org_city: string | null; candidate_phone: string };
+const BOOKABLE_SQL = `SELECT ap.*, j.title, j.org_id, j.interview_type, o.name AS org_name, o.area AS org_area, o.city AS org_city, acc.phone AS candidate_phone
+  FROM applications ap JOIN jobs j ON j.id = ap.job_id JOIN organisations o ON o.id = j.org_id JOIN accounts acc ON acc.id = ap.candidate_account_id WHERE ap.id = ?`;
+
 /** Candidate books a slot. Employer credits for the slot are reserved now, captured after the interview. */
 export async function book(svc: Services, a: Account, appId: string, slotId: string) {
-  const app = svc.db.get<AppRow & { title: string; org_id: string; interview_type: string; org_area: string | null; org_city: string | null }>(
-    `SELECT ap.*, j.title, j.org_id, j.interview_type, o.area AS org_area, o.city AS org_city FROM applications ap
-     JOIN jobs j ON j.id = ap.job_id JOIN organisations o ON o.id = j.org_id WHERE ap.id = ? AND ap.candidate_account_id = ?`, appId, a.id,
-  );
+  const app = svc.db.get<BookableApp>(BOOKABLE_SQL + ' AND ap.candidate_account_id = ?', appId, a.id);
   if (!app) throw notFound('Application not found');
   if (!['shortlisted', 'invited'].includes(app.status)) throw conflict('not_invited', 'This employer has not invited you to book yet');
+  return bookCore(svc, app, slotId, a.id);
+}
+
+/** Employer books an interview straight from a candidate card (WhatsApp "Book interview"). */
+export async function bookForCandidate(svc: Services, emp: Account, appId: string, slotId: string) {
+  const org = orgFor(svc, emp);
+  const app = svc.db.get<BookableApp>(BOOKABLE_SQL, appId);
+  if (!app || app.org_id !== org.id) throw notFound('Application not found');
+  if (!['applied', 'shortlisted', 'invited'].includes(app.status)) throw conflict('bad_status', `This candidate is already ${statusWord(app.status)}`);
+  return bookCore(svc, app, slotId, emp.id);
+}
+
+const statusWord = (s: string) => s.replace('_', ' ');
+
+async function bookCore(svc: Services, app: BookableApp, slotId: string, actor: string) {
   const slot = svc.db.get<{ id: string; job_id: string; starts_at: number; capacity: number; booked: number }>('SELECT * FROM slots WHERE id = ?', slotId);
   if (!slot || slot.job_id !== app.job_id) throw notFound('Slot not found');
   if (slot.starts_at < svc.clock.now() + 30 * MIN) throw conflict('slot_too_soon', 'Pick a slot at least 30 minutes away');
@@ -283,10 +304,10 @@ export async function book(svc: Services, a: Account, appId: string, slotId: str
   svc.db.tx(() => {
     const took = svc.db.run('UPDATE slots SET booked = booked + 1 WHERE id = ? AND booked < capacity', slotId);
     if (took.changes !== 1) throw conflict('slot_full', 'That slot was just taken. Pick another.');
-    const res = svc.wallet.reserve(app.org_id, 'interview_slot', { idemKey: `slot:${app.id}`, actor: a.id, ref: ivId });
+    const res = svc.wallet.reserve(app.org_id, 'interview_slot', { idemKey: `slot:${app.id}`, actor, ref: ivId });
     svc.db.run(
       `INSERT INTO interviews (id, application_id, job_id, candidate_account_id, slot_id, starts_at, reservation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ivId, app.id, app.job_id, a.id, slotId, slot.starts_at, res.id, svc.clock.now(),
+      ivId, app.id, app.job_id, app.candidate_account_id, slotId, slot.starts_at, res.id, svc.clock.now(),
     );
     svc.db.run(`UPDATE applications SET status = 'booked', updated_at = ? WHERE id = ?`, svc.clock.now(), app.id);
   });
@@ -296,10 +317,12 @@ export async function book(svc: Services, a: Account, appId: string, slotId: str
     if (at > svc.clock.now()) svc.enqueue('scheduler', `remind:${ivId}:${n}`, { interview_id: ivId, kind: 'reminder' }, at);
   }
   svc.enqueue('scheduler', `result_nudge:${ivId}`, { interview_id: ivId, kind: 'result_nudge' }, slot.starts_at + 2 * DAY);
-  const place = app.interview_type === 'in_person' ? `Place: ${[app.org_area, app.org_city].filter(Boolean).join(', ')}.` : 'The employer will share the call link.';
-  await svc.wa.send({ phone: a.phone, accountId: a.id, kind: 'template', template: 'resumix_interview_booked', params: [app.title, fmtIst(slot.starts_at), place] });
-  svc.track('interview_booked', a.id, { interview_id: ivId });
-  return svc.db.get('SELECT * FROM interviews WHERE id = ?', ivId);
+  await svc.wa.send({
+    phone: app.candidate_phone, accountId: app.candidate_account_id, kind: 'template', template: 'resumix_interview_booked',
+    params: [app.org_name, app.title, fmtIst(slot.starts_at)], buttonIds: [`iv:change:${ivId}`],
+  });
+  svc.track('interview_booked', actor, { interview_id: ivId });
+  return svc.db.get<{ id: string; starts_at: number }>('SELECT * FROM interviews WHERE id = ?', ivId)!;
 }
 
 export function cancelInterview(svc: Services, interviewId: string, actor: string, reason: string) {
@@ -331,7 +354,7 @@ export function recordOutcome(svc: Services, a: Account, interviewId: string, ou
       svc.db.run(`UPDATE interviews SET status = 'completed', outcome = ? WHERE id = ?`, outcome, iv.id);
       svc.db.run(`UPDATE applications SET status = ?, updated_at = ? WHERE id = ?`, outcome, now, iv.application_id);
       if (iv.reservation_id) svc.wallet.capture(iv.reservation_id);
-      svc.enqueue('notifier', `result:${iv.application_id}`, { application_id: iv.application_id, result: outcome === 'hired' ? 'you are selected. The employer will contact you' : 'not selected this time' });
+      svc.enqueue('notifier', `result:${iv.application_id}`, { application_id: iv.application_id, outcome });
     }
   });
   svc.track('interview_outcome', a.id, { interview_id: iv.id, outcome });
@@ -366,7 +389,7 @@ export async function inviteAiInterview(svc: Services, a: Account, appId: string
   );
   svc.db.run(`UPDATE applications SET status = 'invited', updated_at = ? WHERE id = ? AND status IN ('applied','shortlisted')`, svc.clock.now(), app.id);
   svc.enqueue('scheduler', `aii_expire:${id}`, { ai_interview_id: id, kind: 'ai_interview_expire' }, svc.clock.now() + 3 * DAY);
-  await svc.wa.send({ phone: app.candidate_phone, accountId: app.candidate_account_id, kind: 'template', template: 'resumix_shortlisted', params: ['there', job.title, `${svc.cfg.baseUrl}/app#/ai/${id}`] });
+  await svc.wa.send({ phone: app.candidate_phone, accountId: app.candidate_account_id, kind: 'reply', body: `You are invited to a short text interview for ${job.title}. Start it here within 3 days: ${svc.cfg.baseUrl}/app#/ai/${id}` });
   return { id, credits: res.credits, free: res.quota_units > 0 };
 }
 

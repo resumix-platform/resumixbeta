@@ -9,12 +9,69 @@ import { openTicket } from '../domain/support.ts';
 import { deleteAccount } from '../domain/accounts.ts';
 import { parseJson } from '../db/db.ts';
 import { HttpError } from '../lib/http.ts';
+import { randomId } from '../lib/crypto.ts';
+import { DAY } from '../lib/time.ts';
+import type { Button, List } from '../integrations/whatsapp.ts';
+import { jobsMenu, cardsList, openCard, skipCard, unlockQuote, unlockConfirm, bookStart, slotWindow, bookSlot, type Say } from './employer-cards.ts';
 
 type Session = { state: string; data: Record<string, any> };
-export type InboundMsg = { phone: string; name?: string; kind: 'text' | 'button' | 'document' | 'other'; text: string; mediaId?: string; mime?: string; filename?: string; simulatedFileText?: string };
+export type InboundMsg = {
+  phone: string; name?: string; kind: 'text' | 'button' | 'document' | 'other'; text: string;
+  /** Id of the tapped button, list row or template button (see the action ids in the spec). */
+  actionId?: string;
+  mediaId?: string; mime?: string; filename?: string; simulatedFileText?: string;
+};
 
 const GREETING = 'Vanakkam! Welcome to Resumix.';
-const MENU = ['Find a job', 'Hire staff', 'My status'];
+const MENU: List = {
+  button: 'Choose',
+  rows: [
+    { id: 'role:job', title: 'Find a job', description: 'Job seekers and students' },
+    { id: 'role:hire', title: 'Hire staff', description: 'Shops, SMBs and HR teams' },
+    { id: 'role:college', title: 'College placement', description: 'Placement officers' },
+    { id: 'role:agency', title: 'Agency or partner', description: 'Recruitment agencies and partners' },
+  ],
+};
+export const FALLBACK = "Sorry, I didn't get that. Tap Menu, or send PERSON to reach our team.";
+const HANDOFF = 'I have asked our team to reply here. They answer between 9 AM and 9 PM. I will stay quiet for 24 hours; send MENU if you want me back sooner.';
+const NO_FEES = 'Resumix never asks you for money for a job. If someone did, send REPORT.';
+
+/** Prefilled texts from the website's WhatsApp links pick a role straight away. */
+const PREFILLED: [RegExp, string][] = [
+  [/^hi,? i want a job/, 'role:job'],
+  [/^hi,? i'?m a student/, 'role:job'],
+  [/^hi,? i'?m hiring/, 'role:hire'],
+  [/^hi,? i want the (starter|growth|team) plan/, 'role:hire'],
+  [/^hi,? i'?m a placement officer/, 'role:college'],
+  [/^hi,? i run a recruitment agency/, 'role:agency'],
+  [/^hi,? i want to be a partner/, 'role:agency'],
+];
+
+type Contact = { phone: string; handoff_until: number | null; handoff_ticket_id: string | null; misses: number };
+
+function getContact(svc: Services, phone: string, accountId: string | null): Contact {
+  const now = svc.clock.now();
+  svc.db.run(
+    `INSERT INTO wa_contacts (phone, account_id, created_at, updated_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT (phone) DO UPDATE SET account_id = COALESCE(excluded.account_id, wa_contacts.account_id), updated_at = excluded.updated_at`,
+    phone, accountId, now, now,
+  );
+  return svc.db.get<Contact>('SELECT * FROM wa_contacts WHERE phone = ?', phone)!;
+}
+
+/** Hand the chat to a person: an escalated ticket, an alert, and the bot pauses for 24 hours. */
+function startHandoff(svc: Services, phone: string, accountId: string | null, reason: string) {
+  const now = svc.clock.now();
+  const recent = svc.db.all<{ body: string }>(`SELECT body FROM messages WHERE phone = ? AND direction = 'in' ORDER BY created_at DESC LIMIT 5`, phone).map((r) => r.body).reverse();
+  const id = randomId('tkt_');
+  svc.db.run(
+    `INSERT INTO support_tickets (id, account_id, phone, channel, body, intent, priority, status, owner, created_at) VALUES (?, ?, ?, 'whatsapp', ?, 'handoff', 'normal', 'escalated', 'founder', ?)`,
+    id, accountId, phone, `${reason}. Last messages: ${recent.join(' / ')}`.slice(0, 2000), now,
+  );
+  svc.db.run('UPDATE wa_contacts SET handoff_until = ?, handoff_ticket_id = ?, misses = 0 WHERE phone = ?', now + DAY, id, phone);
+  svc.alert('warn', 'support', `WhatsApp chat handed to a person (${reason})`);
+  svc.track('wa_handoff', accountId, { reason });
+}
 
 function getSession(svc: Services, phone: string): Session {
   const row = svc.db.get<{ state: string; data: string }>('SELECT state, data FROM wa_sessions WHERE phone = ?', phone);
@@ -30,23 +87,50 @@ function saveSession(svc: Services, phone: string, s: Session) {
 
 /** Handles one inbound message and sends the replies. Returns the reply texts (for tests and the simulator). */
 export async function handleInbound(svc: Services, m: InboundMsg): Promise<string[]> {
-  const replies: { body: string; buttons?: string[] }[] = [];
-  const say = (body: string, buttons?: string[]) => replies.push({ body, buttons });
+  const replies: { body: string; buttons?: (string | Button)[]; list?: List }[] = [];
+  const say: Say = (body, buttons, list) => { replies.push({ body, buttons, list }); };
   const phone = m.phone.replace(/\D/g, '');
   const text = (m.text ?? '').trim();
   const cmd = text.toLowerCase();
   const s = getSession(svc, phone);
   let acct = svc.db.get<Account>(`SELECT * FROM accounts WHERE phone = ? AND status = 'active'`, phone) ?? null;
+  const contact = getContact(svc, phone, acct?.id ?? null);
+  const now = svc.clock.now();
+
+  // During a handoff a person answers; the bot stays quiet unless asked back with MENU.
+  if (contact.handoff_until && contact.handoff_until > now) {
+    if (cmd !== 'menu') return [];
+    svc.db.run('UPDATE wa_contacts SET handoff_until = NULL WHERE phone = ?', phone);
+  }
+
+  let missed = false;
+  const miss = (hint?: string) => { missed = true; if (hint) say(hint); else say(FALLBACK, undefined, MENU); };
+  const action = m.actionId && /^(role|emp|card|slotwin|iv|job|alerts|menu):/.test(m.actionId) ? m.actionId : PREFILLED.find(([re]) => re.test(cmd))?.[1];
+
+  // Someone whose first message is already a menu choice gets that choice, not the greeting.
+  if (s.state === 'new' && /^(find a job|hire staff)$/.test(cmd)) s.state = 'menu';
 
   try {
-    // Commands that work from any state.
-    if (/^(hi|hello|hey|vanakkam|start|menu)\b/.test(cmd) || s.state === 'new') {
+    if (action) {
+      await onAction(svc, m, action, acct, s, say, (a) => (acct = a));
+    } else if (/^(person|agent|human|talk to us|talk to a person)$/.test(cmd)) {
+      startHandoff(svc, phone, acct?.id ?? null, 'asked for a person');
+      say(HANDOFF);
+    } else if (/^(pay|fee|fees|money|payment)$/.test(cmd)) {
+      if (acct?.type === 'employer') say(`Credits are ₹1 each plus GST. Your free allowance and balance are at ${svc.cfg.baseUrl}/app. Buying credits on WhatsApp comes soon.`);
+      else say(NO_FEES);
+    } else if (cmd === 'report') {
+      startHandoff(svc, phone, acct?.id ?? null, 'REPORT: possible scam or abuse');
+      say('Thank you for telling us. Our team will look at it today and reply here. Do not pay anyone for a job.');
+    } else if (/^(thanks|thank you|ok|okay|thx)\b/.test(cmd)) {
+      say('You are welcome. Send MENU any time.');
+    } else if (/^(hi|hello|hey|vanakkam|start|menu)\b/.test(cmd) || s.state === 'new') {
       s.state = 'menu';
-      say(`${GREETING} What would you like to do?`, MENU);
+      say(`${GREETING} What would you like to do?`, undefined, MENU);
     } else if (cmd === 'stop') {
       if (acct) setConsent(svc, acct.id, 'marketing', false);
       say('Done. You will not get job alerts. You will still get updates about jobs you applied to. Reply START to see the menu.');
-    } else if (cmd === 'delete') {
+    } else if (cmd === 'delete' || cmd === 'delete my data') {
       s.state = 'confirm_delete';
       say('This deletes your Resumix card, resume and applications. Reply DELETE YES to confirm, or MENU to go back.');
     } else if (cmd === 'delete yes' && s.state === 'confirm_delete') {
@@ -62,11 +146,11 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
       }
     } else if (cmd === 'help') {
       s.state = 'support';
-      say('Tell us what went wrong in one message and we will help.');
+      say('Tell us what went wrong in one message and we will help, or send PERSON to reach our team.');
     } else if (m.kind === 'document') {
       await onDocument(svc, m, acct, s, say);
     } else {
-      await onState(svc, m, text, cmd, acct, s, say, (a) => (acct = a));
+      await onState(svc, m, text, cmd, acct, s, say, (a) => (acct = a), miss);
     }
   } catch (e) {
     if (e instanceof HttpError) say(e.message);
@@ -76,14 +160,73 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
     }
   }
 
+  // Two messages in a row the bot did not understand: hand over to a person.
+  if (missed && contact.misses + 1 >= 2) {
+    replies.length = 0;
+    startHandoff(svc, phone, acct?.id ?? null, 'bot did not understand twice');
+    say(HANDOFF);
+  } else {
+    svc.db.run('UPDATE wa_contacts SET misses = ?, account_id = COALESCE(?, account_id) WHERE phone = ?', missed ? contact.misses + 1 : 0, acct?.id ?? null, phone);
+  }
+
   saveSession(svc, phone, s);
-  for (const r of replies) await svc.wa.send({ phone, accountId: acct?.id, kind: 'reply', body: r.body, buttons: r.buttons });
-  return replies.map((r) => r.body + (r.buttons?.length ? `\n[${r.buttons.join(' | ')}]` : ''));
+  for (const r of replies) await svc.wa.send({ phone, accountId: acct?.id, kind: 'reply', body: r.body, buttons: r.buttons, list: r.list });
+  return replies.map((r) => {
+    const titles = r.list ? r.list.rows.map((x) => x.title) : (r.buttons ?? []).map((b) => (typeof b === 'string' ? b : b.title));
+    return r.body + (titles.length ? `\n[${titles.join(' | ')}]` : '');
+  });
+}
+
+/** Taps on buttons and list rows. Ids carry the record; every handler re-checks who owns it. */
+async function onAction(svc: Services, m: InboundMsg, id: string, acct: Account | null, s: Session, say: Say, setAcct: (a: Account) => void) {
+  const [kind, verb, a1, a2] = id.split(':');
+  const phone = m.phone.replace(/\D/g, '');
+  if (kind === 'role') {
+    if (verb === 'job' || verb === 'hire') {
+      s.state = 'menu';
+      return onState(svc, m, verb === 'job' ? 'find' : 'hire', verb === 'job' ? 'find' : 'hire', acct, s, say, setAcct, () => say(FALLBACK, undefined, MENU));
+    }
+    s.state = 'org_intake';
+    s.data.role = verb;
+    return say(`Our team sets up ${verb === 'college' ? 'college placement' : 'agency and partner'} accounts. Send your ${verb === 'college' ? 'college' : 'agency'} name and city in one message, and we will reply here today.`);
+  }
+  if (kind === 'emp') {
+    if (verb === 'cards') return cardsList(svc, acct, a1, say);
+    if (verb === 'newjob') {
+      s.state = 'emp_job_title';
+      return say('What job do you want to fill? For example: Accountant, Delivery boy, Sales executive.');
+    }
+  }
+  if (kind === 'card') {
+    if (verb === 'open') return openCard(svc, acct, a1, say);
+    if (verb === 'skip') return skipCard(svc, acct, a1, say);
+    if (verb === 'unlock') return unlockQuote(svc, acct, a1, say);
+    if (verb === 'unlock_ok') return unlockConfirm(svc, acct, a1, say);
+    if (verb === 'book') return bookStart(svc, acct, a1, say);
+    if (verb === 'slot') return bookSlot(svc, acct, a1, a2, say);
+  }
+  if (kind === 'slotwin') return slotWindow(svc, acct, verb, a1, say);
+  if (kind === 'alerts' && verb === 'stop') {
+    if (acct) setConsent(svc, acct.id, 'marketing', false);
+    return say('Done. You will not get job alerts. Reply START to see the menu.');
+  }
+  if (kind === 'menu' && verb === 'jobs' || kind === 'job') {
+    if (!acct || acct.type !== 'candidate') return say(FALLBACK, undefined, MENU);
+    const card = svc.db.get<{ city: string | null }>('SELECT city FROM cards WHERE account_id = ?', acct.id);
+    return listJobs(svc, acct, card?.city ?? null, s, say);
+  }
+  if (kind === 'iv') {
+    // Interview confirm, can't make it and change time are built in sprint 2.
+    if (verb === 'ready') return say('Great, see you there. Send PERSON if anything changes.');
+    startHandoff(svc, phone, acct?.id ?? null, `interview ${verb === 'cant' ? "can't make it" : 'change time'} (${a1})`);
+    return say('Got it. Our team will help you pick a new time and reply here today.');
+  }
+  return say(FALLBACK, undefined, MENU);
 }
 
 async function onState(
   svc: Services, m: InboundMsg, text: string, cmd: string, acct: Account | null, s: Session,
-  say: (b: string, btn?: string[]) => void, setAcct: (a: Account) => void,
+  say: Say, setAcct: (a: Account) => void, miss: (hint?: string) => void,
 ) {
   const phone = m.phone.replace(/\D/g, '');
   switch (s.state) {
@@ -101,12 +244,13 @@ async function onState(
         const a = acct ?? findOrCreateAccount(svc, phone, 'employer', m.name);
         setAcct(a);
         if (a.type !== 'employer') return say('This number is registered as a job seeker. To hire, use another number or write HELP.');
+        if (jobsMenu(svc, a, say)) return;
         const org = svc.db.get('SELECT id FROM organisations WHERE owner_account_id = ?', a.id);
         s.state = org ? 'emp_job_title' : 'emp_business';
         return say(org ? 'What job do you want to fill? For example: Accountant, Delivery boy, Sales executive.' : 'What is the name of your business?');
       }
       if (cmd === '3') return say('Reply STATUS to see your applications.');
-      return say('Please pick one option.', MENU);
+      return miss();
     }
     case 'cand_name':
       if (text.length < 2) return say('Please type your name.');
@@ -145,7 +289,7 @@ async function onState(
         setConsent(svc, acct!.id, 'marketing', true);
         return say('Job alerts are on. Reply STOP any time to turn them off.');
       }
-      return say('Reply with a job number to apply, MORE for more jobs, or ALERTS to get new jobs on WhatsApp.');
+      return miss('Reply with a job number to apply, MORE for more jobs, or ALERTS to get new jobs on WhatsApp.');
     }
     case 'emp_business':
       upsertOrg(svc, acct!, { name: text });
@@ -176,6 +320,10 @@ async function onState(
         `Your ${job.title} post is in review. It goes live once your business is verified, usually the same day. ${job.charge.free ? 'This post is from your free monthly posts.' : `This post used ${job.charge.credits} credits.`} See applicants at ${svc.cfg.baseUrl}/app`,
       );
     }
+    case 'org_intake':
+      startHandoff(svc, phone, acct?.id ?? null, `${s.data.role === 'college' ? 'College' : 'Agency or partner'} signup: ${text.slice(0, 200)}`);
+      s.state = 'menu';
+      return say('Thank you. Our team will reply here today to set up your account.');
     case 'support': {
       const r = await openTicket(svc, { accountId: acct?.id, phone, channel: 'whatsapp', body: text });
       s.state = 'menu';
@@ -183,11 +331,11 @@ async function onState(
     }
     default:
       s.state = 'menu';
-      return say(`${GREETING} What would you like to do?`, MENU);
+      return say(`${GREETING} What would you like to do?`, undefined, MENU);
   }
 }
 
-async function onDocument(svc: Services, m: InboundMsg, acct: Account | null, s: Session, say: (b: string, btn?: string[]) => void) {
+async function onDocument(svc: Services, m: InboundMsg, acct: Account | null, s: Session, say: Say) {
   if (!acct || acct.type !== 'candidate') return say('Reply 1 first to make your job seeker card, then send your resume.');
   let bytes: Uint8Array | null = null;
   if (m.simulatedFileText) bytes = new TextEncoder().encode(m.simulatedFileText);
@@ -198,7 +346,7 @@ async function onDocument(svc: Services, m: InboundMsg, acct: Account | null, s:
   return listJobs(svc, acct, card.city, s, say, `Resume added. We found these skills: ${r.card.skills.slice(0, 6).join(', ') || 'none yet'}.`);
 }
 
-function listJobs(svc: Services, a: Account, city: string | null, s: Session, say: (b: string, btn?: string[]) => void, intro?: string, page = 1) {
+function listJobs(svc: Services, a: Account, city: string | null, s: Session, say: Say, intro?: string, page = 1) {
   const jobs = searchJobs(svc, { city: city ?? undefined, page }).slice(0, 5);
   s.state = 'jobs';
   s.data.listed = jobs.map((j) => j.id);
@@ -213,3 +361,4 @@ function listJobs(svc: Services, a: Account, city: string | null, s: Session, sa
 function statusLabel(s: string) {
   return ({ applied: 'applied', shortlisted: 'shortlisted, book a slot', invited: 'invited to interview', booked: 'interview booked', interviewed: 'interviewed', hired: 'selected', not_selected: 'not selected', withdrawn: 'withdrawn' } as Record<string, string>)[s] ?? s;
 }
+

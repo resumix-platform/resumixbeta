@@ -3,6 +3,7 @@
 import type { Router } from '../lib/router.ts';
 import type { Services } from '../services.ts';
 import { json } from '../lib/http.ts';
+import { safeEqual } from '../lib/crypto.ts';
 import { parseWebhook, verifyMetaSignature } from '../integrations/whatsapp.ts';
 import { handleInbound } from '../whatsapp/bot.ts';
 
@@ -21,22 +22,37 @@ export function webhookRoutes(r: Router<Services>) {
     const raw = await ctx.req.text();
     const ok = await verifyMetaSignature(svc.cfg.whatsapp.appSecret, raw, ctx.req.headers.get('x-hub-signature-256'));
     if (!ok) return json({ error: 'bad_signature' }, 401);
+    return handleWebhookBody(svc, raw);
+  });
+
+  // Messages Vezly forwards from +91 82489 69287 (same Cloud API body as Meta). Vezly's signing
+  // scheme is not documented, so this route takes a shared key in ?key= or X-Vezly-Key and stays
+  // closed (403) until VEZLY_WEBHOOK_SECRET is set.
+  r.post('/webhooks/vezly', async (ctx) => {
+    const svc = ctx.env;
+    const secret = svc.cfg.whatsapp.vezlyWebhookSecret;
+    const key = ctx.url.searchParams.get('key') ?? ctx.req.headers.get('x-vezly-key') ?? '';
+    if (!secret || !safeEqual(secret, key)) return json({ error: 'forbidden' }, 403);
+    return handleWebhookBody(svc, await ctx.req.text());
+  });
+
+  async function handleWebhookBody(svc: Services, raw: string) {
     let body: any;
     try { body = JSON.parse(raw); } catch { return json({ error: 'invalid_json' }, 400); }
     for (const ev of parseWebhook(body)) {
       if (ev.type === 'status') { svc.wa.updateStatus(ev.id, ev.status); continue; }
       const acct = svc.db.get<{ id: string }>('SELECT id FROM accounts WHERE phone = ?', ev.phone);
-      const fresh = svc.wa.recordInbound(ev.phone, ev.id, ev.kind, ev.text, { filename: ev.filename, mime: ev.mime }, acct?.id ?? null);
+      const fresh = svc.wa.recordInbound(ev.phone, ev.id, ev.kind, ev.text, { filename: ev.filename, mime: ev.mime, action_id: ev.actionId }, acct?.id ?? null);
       if (!fresh) continue; // Meta retries; never answer the same message twice
       try {
         svc.limit(`wa_in:${ev.phone}`, 30, 60_000);
-        await handleInbound(svc, { phone: ev.phone, name: ev.name, kind: ev.kind, text: ev.text, mediaId: ev.mediaId, mime: ev.mime, filename: ev.filename });
+        await handleInbound(svc, { phone: ev.phone, name: ev.name, kind: ev.kind, text: ev.text, actionId: ev.actionId, mediaId: ev.mediaId, mime: ev.mime, filename: ev.filename });
       } catch (e) {
         console.error('[wa webhook]', e);
       }
     }
     return json({ ok: true });
-  });
+  }
 
   r.post('/webhooks/razorpay', async (ctx) => {
     const svc = ctx.env;

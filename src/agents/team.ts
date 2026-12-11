@@ -115,13 +115,22 @@ async function notifier(svc: Services, task: Task) {
     if (!job?.phone) return 'no employer phone';
     const n = svc.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM applications WHERE job_id = ? AND status = 'applied'`, job.id)!.n;
     if (!n) return 'no new applicants';
-    const m = await svc.wa.send({ phone: job.phone, accountId: job.owner, kind: 'template', template: 'resumix_new_applicant', params: [job.title, String(n)] });
+    const m = await svc.wa.send({
+      phone: job.phone, accountId: job.owner, kind: 'template', template: 'resumix_new_applicants',
+      params: [String(n), job.title], buttonIds: [`emp:cards:${job.id}`, `emp:cards:${job.id}`],
+    });
     return `employer told about ${n} (${m.status})`;
   }
   if (task.task_key.startsWith('result:')) {
-    const app = svc.db.get<any>('SELECT ap.*, j.title, a.phone FROM applications ap JOIN jobs j ON j.id = ap.job_id JOIN accounts a ON a.id = ap.candidate_account_id WHERE ap.id = ?', task.payload.application_id);
+    const app = svc.db.get<any>(
+      `SELECT ap.*, j.title, j.city, o.name AS org_name, a.phone FROM applications ap JOIN jobs j ON j.id = ap.job_id
+       JOIN organisations o ON o.id = j.org_id JOIN accounts a ON a.id = ap.candidate_account_id WHERE ap.id = ?`, task.payload.application_id);
     if (!app?.phone) return 'candidate gone';
-    const m = await svc.wa.send({ phone: app.phone, accountId: app.candidate_account_id, kind: 'template', template: 'resumix_result', params: [app.title, task.payload.result] });
+    // Meta filed both result templates as marketing. Inside the 24-hour window we reply free-form
+    // instead, so a candidate without marketing consent still hears the result.
+    const hired = task.payload.outcome === 'hired';
+    const params = hired ? [app.org_name, app.title] : [app.org_name, app.title, String(svc.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM jobs WHERE status = 'live' AND city = ?`, app.city)!.n)];
+    const m = await svc.wa.sendNotice({ phone: app.phone, accountId: app.candidate_account_id, kind: 'template', template: hired ? 'resumix_result_selected' : 'resumix_result_not_selected', params, buttonIds: hired ? [] : ['menu:jobs'] });
     svc.db.run(`UPDATE interviews SET result_sent_at = ? WHERE application_id = ?`, svc.clock.now(), app.id);
     return `result sent (${m.status})`;
   }
@@ -141,14 +150,17 @@ async function scheduler(svc: Services, task: Task) {
     return 'expired, credits returned';
   }
   const iv = svc.db.get<any>(
-    `SELECT i.*, j.title, a.phone, o.owner_account_id, oa.phone AS employer_phone FROM interviews i JOIN jobs j ON j.id = i.job_id
+    `SELECT i.*, j.title, o.name AS org_name, a.phone, o.owner_account_id, oa.phone AS employer_phone FROM interviews i JOIN jobs j ON j.id = i.job_id
      JOIN organisations o ON o.id = j.org_id JOIN accounts a ON a.id = i.candidate_account_id JOIN accounts oa ON oa.id = o.owner_account_id WHERE i.id = ?`,
     task.payload.interview_id,
   );
   if (!iv) return 'interview gone';
   if (kind === 'reminder') {
     if (iv.status !== 'booked' || !iv.phone) return 'not booked any more';
-    const m = await svc.wa.send({ phone: iv.phone, accountId: iv.candidate_account_id, kind: 'template', template: 'resumix_interview_reminder', params: [iv.title, fmtIst(iv.starts_at)] });
+    const m = await svc.wa.send({
+      phone: iv.phone, accountId: iv.candidate_account_id, kind: 'template', template: 'resumix_interview_reminder',
+      params: [iv.org_name, iv.title, fmtIst(iv.starts_at)], buttonIds: [`iv:ready:${iv.id}`, `iv:cant:${iv.id}`],
+    });
     svc.db.run('UPDATE interviews SET reminder_sent_at = ? WHERE id = ?', svc.clock.now(), iv.id);
     return `reminder ${m.status}`;
   }
@@ -302,7 +314,11 @@ export async function decideApproval(svc: Services, id: string, approve: boolean
         for (const accId of p.account_ids ?? []) {
           const acc = svc.db.get<{ phone: string }>(`SELECT phone FROM accounts WHERE id = ? AND status = 'active'`, accId);
           if (!acc?.phone || !job) continue;
-          const m = await svc.wa.send({ phone: acc.phone, accountId: accId, kind: 'template', template: 'resumix_job_alert', params: [job.title, job.city, `₹${job.salary_min.toLocaleString('en-IN')}-${job.salary_max.toLocaleString('en-IN')}`] });
+          const m = await svc.wa.send({
+            phone: acc.phone, accountId: accId, kind: 'template', template: 'resumix_new_job_match',
+            params: [job.title, [job.area, job.city].filter(Boolean).join(', '), `₹${job.salary_min.toLocaleString('en-IN')} to ₹${job.salary_max.toLocaleString('en-IN')}`],
+            buttonIds: [`job:see:${job.id}`, 'alerts:stop'],
+          });
           if (m.status !== 'blocked') sent++;
         }
         outcome = `approved, ${sent} queued`;

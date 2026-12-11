@@ -225,7 +225,7 @@ export function adminRoutes(r: Router<Services>) {
     const phone = qs(ctx, 'phone');
     return json({
       messages: ctx.env.db.all(
-        `SELECT id, phone, direction, kind, template, category, body, status, error, cost_paise, send_after, created_at FROM messages
+        `SELECT id, phone, direction, kind, template, category, body, payload, status, error, cost_paise, send_after, created_at FROM messages
          ${phone ? 'WHERE phone = ?' : ''} ORDER BY created_at DESC LIMIT 200`, ...(phone ? [phone.replace(/\D/g, '')] : []),
       ),
     });
@@ -234,12 +234,12 @@ export function adminRoutes(r: Router<Services>) {
   r.post('/api/admin/simulate', async (ctx) => {
     await admin(ctx);
     const s = ctx.env;
-    const b = requireFields(await body(ctx), { phone: 'string', text: 'string?', file_text: 'string?', name: 'string?' });
+    const b = requireFields(await body(ctx), { phone: 'string', text: 'string?', file_text: 'string?', name: 'string?', action_id: 'string?' });
     const phone = b.phone.replace(/\D/g, '').replace(/^(\d{10})$/, '91$1');
     if (!s.wa.dryRun) throw badRequest('live_mode', 'The simulator only runs while WhatsApp sending is off');
-    const kind = b.file_text ? 'document' : 'text';
+    const kind = b.file_text ? 'document' : b.action_id ? 'button' : 'text';
     s.wa.recordInbound(phone, null, kind, b.text ?? '', { simulated: true }, null);
-    const replies = await handleInbound(s, { phone, name: b.name, kind, text: b.text ?? '', simulatedFileText: b.file_text, filename: 'resume.txt' });
+    const replies = await handleInbound(s, { phone, name: b.name, kind, text: b.text ?? '', actionId: b.action_id, simulatedFileText: b.file_text, filename: 'resume.txt' });
     await runDue(s, AGENTS);
     return json({ replies });
   });

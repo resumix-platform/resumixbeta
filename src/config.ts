@@ -16,6 +16,10 @@ export type Config = {
     verifyToken: string;
     displayNumber: string;
     graphVersion: string;
+    /** Pending templates that Meta has since approved (comma list), so no code change is needed. */
+    extraApproved: string[];
+    /** Shared key for messages forwarded by Vezly to /webhooks/vezly. Empty keeps the route closed. */
+    vezlyWebhookSecret: string;
   };
   razorpay: { keyId: string; keySecret: string; webhookSecret: string; enabled: boolean };
   turnstile: { secret: string; enabled: boolean };
@@ -53,6 +57,8 @@ export function loadConfig(e: Record<string, string | undefined>): Config {
       verifyToken: e.WHATSAPP_VERIFY_TOKEN || (env === 'production' ? '' : 'dev-verify-token'),
       displayNumber: e.WHATSAPP_DISPLAY_NUMBER || '918248969287',
       graphVersion: e.WHATSAPP_GRAPH_VERSION || 'v21.0',
+      extraApproved: (e.WA_TEMPLATES_APPROVED || '').split(',').map((x) => x.trim()).filter(Boolean),
+      vezlyWebhookSecret: e.VEZLY_WEBHOOK_SECRET || '',
     },
     razorpay: {
       keyId: rzpKey,

@@ -362,6 +362,21 @@ CREATE TABLE kv (
   value TEXT NOT NULL
 );
 `,
+  // 5: WhatsApp bot sprint 1. One row per WhatsApp number: role, handoff to a person, and how many
+  // messages in a row the bot did not understand. Employers can skip a card without rejecting it.
+  `
+CREATE TABLE wa_contacts (
+  phone TEXT PRIMARY KEY,
+  account_id TEXT,
+  role TEXT,
+  handoff_until INTEGER,
+  handoff_ticket_id TEXT,
+  misses INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+ALTER TABLE applications ADD COLUMN employer_skipped_at INTEGER;
+`,
 ];
 
 export function migrate(db: Db) {

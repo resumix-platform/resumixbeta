@@ -85,7 +85,9 @@ test('full hiring loop: post, apply, screen, unlock, shortlist, book, hire', asy
   assert.deepEqual(t.svc.wallet.reconcile(), [], 'ledger matches credit lots');
   const msgs = await t.call('GET', '/api/admin/messages', undefined, admin);
   const templates = msgs.data.messages.map((m: any) => m.template).filter(Boolean);
-  for (const name of ['resumix_application_received', 'resumix_shortlisted', 'resumix_interview_booked']) assert.ok(templates.includes(name), name + ' queued');
+  assert.ok(templates.includes('resumix_interview_booked'), 'interview booked template queued');
+  const booking = msgs.data.messages.find((m: any) => m.template === 'resumix_interview_booked');
+  assert.deepEqual(JSON.parse(booking.payload).params.slice(0, 2), ['Priya Stores', 'Billing executive'], 'employer, role, time order matches Meta');
   assert.ok(msgs.data.messages.every((m: any) => m.direction === 'in' || ['dry_run', 'queued', 'held'].includes(m.status)), 'nothing sent live in dry run');
   assert.equal(t.sent.length, 0, 'no network calls');
   void orgId;

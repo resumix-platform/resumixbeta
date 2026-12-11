@@ -43,5 +43,7 @@ export async function answerTicket(svc: Services, id: string, answer: string, cl
     await svc.wa.send({ phone: t.phone, accountId: t.account_id, kind: 'reply', body: answer });
     sent = true;
   }
+  // The team has replied, so the bot can answer this number again.
+  if (t.phone) svc.db.run('UPDATE wa_contacts SET handoff_until = NULL, misses = 0 WHERE phone = ?', t.phone);
   return { ok: true, whatsapp_reply: sent };
 }
