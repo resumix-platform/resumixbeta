@@ -1,0 +1,4 @@
+# Copy to .dev.vars for `npx wrangler dev` (local only; never commit .dev.vars).
+SESSION_SECRET=change-me-to-48-random-characters
+BETA_PASSWORD=change-me
+ADMIN_PHONES=91XXXXXXXXXX

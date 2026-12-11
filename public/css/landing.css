@@ -1,0 +1,9 @@
+.hero{background:linear-gradient(160deg,var(--navy) 0%,#22397a 100%);color:#fff;padding:56px 0 64px}
+.hero-grid{display:grid;grid-template-columns:1.2fr 1fr;gap:40px;align-items:center}
+.hero h1{font-size:clamp(2rem,4.6vw,3.2rem);font-weight:800}.lead{font-size:1.1rem;color:#d7def0;max-width:34rem}
+.eyebrow{color:var(--green);font-weight:700;margin:0 0 8px}.btn.big{padding:14px 22px;font-size:1rem}.hero .btn.ghost{background:transparent;color:#fff;border-color:#4b5f96}
+.hero .muted{color:#aab6d6}.phone{background:#efeae2;border-radius:24px;padding:16px;display:flex;flex-direction:column;border:8px solid #0d1836;color:var(--ink)}
+.section{padding:48px 20px}.band{background:#fff;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.ticks{list-style:none;padding:0;margin:0}.ticks li{padding:10px 0 10px 30px;position:relative;font-size:1.02rem}.ticks li:before{content:"✓";position:absolute;left:0;color:var(--green);font-weight:800}
+.pack .stat{color:var(--navy)}.foot{background:var(--navy);color:#cfd8ee;padding:20px 0}.foot a{color:#fff}
+@media(max-width:800px){.hero-grid{grid-template-columns:1fr}.phone{display:none}}

@@ -1,0 +1,14 @@
+[Unit]
+Description=Resumix nightly database backup
+
+[Service]
+Type=oneshot
+User=resumix
+Group=resumix
+WorkingDirectory=/opt/resumix
+EnvironmentFile=/etc/resumix/resumix.env
+ExecStart=/usr/local/bin/node --disable-warning=ExperimentalWarning scripts/backup.ts /var/lib/resumix/backups
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/resumix

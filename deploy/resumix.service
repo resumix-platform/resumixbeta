@@ -1,0 +1,21 @@
+[Unit]
+Description=Resumix app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=resumix
+Group=resumix
+WorkingDirectory=/opt/resumix
+EnvironmentFile=/etc/resumix/resumix.env
+ExecStart=/usr/local/bin/node --disable-warning=ExperimentalWarning src/server.ts
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/resumix
+
+[Install]
+WantedBy=multi-user.target

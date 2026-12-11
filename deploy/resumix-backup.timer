@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up the Resumix database every night at 3 AM India time
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Asia/Kolkata
+Persistent=true
+
+[Install]
+WantedBy=timers.target

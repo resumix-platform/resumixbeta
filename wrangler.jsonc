@@ -1,0 +1,30 @@
+// Cloudflare Workers config for the Resumix private beta. See DEPLOY.md.
+// Secrets are NOT kept here; set them with `npx wrangler secret put NAME` (list in DEPLOY.md).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "resumix",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-11",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none"
+  },
+  // One SQLite-backed Durable Object holds the whole database (works on the Workers Free plan).
+  "durable_objects": {
+    "bindings": [{ "name": "CORE", "class_name": "ResumixCore" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ResumixCore"] }],
+  // The agents run on the Durable Object's 1-minute alarm; this cron only re-arms it if it ever stops.
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "vars": {
+    "NODE_ENV": "production",
+    "PRIVATE_BETA": "true",
+    "AI_PROVIDER": "rules",
+    "WHATSAPP_SEND_ENABLED": "false",
+    "BASE_URL": "https://resumix.YOUR-SUBDOMAIN.workers.dev"
+  },
+  "observability": { "enabled": true }
+}

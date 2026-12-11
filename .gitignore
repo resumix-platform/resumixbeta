@@ -1,0 +1,8 @@
+node_modules
+.env
+data/
+*.db
+*.db-*
+.dev.vars
+.wrangler/
+node_modules/

@@ -1,0 +1,320 @@
+// The Resumix AI agent team. Each agent is a small, testable function over the task queue.
+// Directors follow the landing page org chart: the founder owns the team, Claude is Chief of Staff.
+import type { Services } from '../services.ts';
+import type { AgentDef, Task } from './runtime.ts';
+import { requestApproval } from './runtime.ts';
+import { parseJson } from '../db/db.ts';
+import { DAY, fmtIst, istDayKey, IST_OFFSET_MIN, MIN } from '../lib/time.ts';
+import { isValidGstin } from '../domain/profiles.ts';
+import { notFound, conflict } from '../lib/http.ts';
+import { CATEGORY_COST_PAISE } from '../integrations/whatsapp.ts';
+
+const SCAM_PATTERNS = [
+  /registration\s*fee/i, /security\s*deposit/i, /pay\s*(rs\.?|₹|inr)\s*\d+/i, /processing\s*fee/i, /training\s*fee/i,
+  /joining\s*fee/i, /earn\s*(rs\.?|₹)?\s*\d+\s*(per|a)\s*day\s*from\s*home/i, /no\s*interview.*guaranteed/i, /\bupi\b/i,
+];
+const CONTACT_PATTERN = /(\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}|https?:\/\/|wa\.me|t\.me/i;
+
+// ---- Hiring department ------------------------------------------------------------------------
+
+/** Screener: AI fit score with 3 reasons. Uses free monthly screens; paid screens only when the employer confirmed them. */
+async function screener(svc: Services, task: Task) {
+  const app = svc.db.get<any>(
+    `SELECT ap.*, j.title, j.description, j.skills AS job_skills, j.min_years, j.city AS job_city, j.salary_max, j.languages AS job_langs, j.org_id
+     FROM applications ap JOIN jobs j ON j.id = ap.job_id WHERE ap.id = ?`, task.payload.application_id,
+  );
+  if (!app) return 'application gone';
+  if (app.screen_status === 'done') return 'already screened';
+  const idemKey = `screen:${app.id}`;
+  // A paid screen the employer confirmed, or an earlier free one.
+  let res =
+    svc.db.get<{ id: string; status: string }>(`SELECT id, status FROM reservations WHERE idem_key = ? AND status = 'reserved'`, `${idemKey}:paid`) ??
+    svc.db.get<{ id: string; status: string }>(`SELECT id, status FROM reservations WHERE idem_key = ? AND status = 'reserved'`, idemKey);
+  if (!res) {
+    const free = (svc.wallet.balance(app.org_id).quotas as any).ai_screen?.left ?? 0;
+    if (free <= 0) {
+      svc.db.run(`UPDATE applications SET screen_status = 'skipped', updated_at = ? WHERE id = ?`, svc.clock.now(), app.id);
+      return 'skipped: no free screens left this month';
+    }
+    res = svc.wallet.reserve(app.org_id, 'ai_screen', { idemKey, actor: 'agent:screener', ref: app.id });
+  }
+  const card = svc.db.get<any>('SELECT * FROM cards WHERE id = ?', app.card_id)!;
+  const f = parseJson<any>(card.fields, {});
+  const result = await svc.ai.screen({
+    job: { title: app.title, description: app.description, skills: parseJson(app.job_skills, []), min_years: app.min_years, city: app.job_city, salary_max: app.salary_max, languages: parseJson(app.job_langs, []) },
+    card: { skills: parseJson(card.skills, []), years_exp: card.years_exp, city: card.city, expected_salary: card.expected_salary, resume_text: card.resume_text, languages: f.languages ?? [] },
+  });
+  svc.db.tx(() => {
+    svc.db.run(`UPDATE applications SET screen_status = 'done', screen_score = ?, screen_reasons = ?, updated_at = ? WHERE id = ?`, result.score, JSON.stringify(result.reasons), svc.clock.now(), app.id);
+    if (res!.status === 'reserved') svc.wallet.capture(res!.id);
+  });
+  return `scored ${result.score}`;
+}
+
+/** Job checker: blocks fee-taking and contact-dodging posts, checks salary sense, waits for business verification. */
+async function jobChecker(svc: Services, task: Task) {
+  const job = svc.db.get<any>('SELECT j.*, o.verification FROM jobs j JOIN organisations o ON o.id = j.org_id WHERE j.id = ?', task.payload.job_id);
+  if (!job) return 'job gone';
+  if (job.status !== 'review') return `not in review (${job.status})`;
+  const text = `${job.title}\n${job.description}`;
+  const flags: string[] = [];
+  if (SCAM_PATTERNS.some((r) => r.test(text))) flags.push('asks candidates for money');
+  if (CONTACT_PATTERN.test(job.description)) flags.push('has a phone number or link in the description');
+  if (job.salary_min < 3000) flags.push('salary below ₹3,000 a month');
+  if (job.salary_max > 500000) flags.push('salary above ₹5 lakh a month');
+  if (job.salary_max > job.salary_min * 4) flags.push('salary range is very wide');
+  if (flags.length) {
+    const already = svc.db.get(`SELECT 1 FROM approvals WHERE kind = 'job_review' AND status = 'pending' AND payload LIKE ?`, `%${job.id}%`);
+    if (!already) requestApproval(svc, 'job_review', `Check job post: ${job.title}`, flags.join('; '), { job_id: job.id }, 'job_checker');
+    svc.db.run('UPDATE jobs SET review_note = ? WHERE id = ?', 'Our team is checking this post', job.id);
+    return `held for review: ${flags.join(', ')}`;
+  }
+  if (job.verification !== 'verified') {
+    svc.db.run('UPDATE jobs SET review_note = ? WHERE id = ?', 'Waiting for business verification', job.id);
+    return 'waiting for business verification';
+  }
+  publishJob(svc, job.id);
+  return 'published';
+}
+
+export function publishJob(svc: Services, jobId: string) {
+  const now = svc.clock.now();
+  svc.db.tx(() => {
+    const r = svc.db.run(`UPDATE jobs SET status = 'live', review_note = NULL, live_at = ?, expires_at = ? WHERE id = ? AND status = 'review'`, now, now + 30 * DAY, jobId);
+    if (r.changes !== 1) return;
+    const res = svc.db.get<{ id: string; status: string }>('SELECT id, status FROM reservations WHERE idem_key = ?', `job_post:${jobId}`);
+    if (res?.status === 'reserved') svc.wallet.capture(res.id);
+  });
+  svc.enqueue('outreach_drafter', `alerts:${jobId}`, { job_id: jobId }, now + 5 * MIN);
+}
+
+export function rejectJob(svc: Services, jobId: string, note: string) {
+  svc.db.tx(() => {
+    svc.db.run(`UPDATE jobs SET status = 'rejected', review_note = ? WHERE id = ? AND status = 'review'`, note, jobId);
+    const res = svc.db.get<{ id: string; status: string }>('SELECT id, status FROM reservations WHERE idem_key = ?', `job_post:${jobId}`);
+    if (res?.status === 'reserved') svc.wallet.release(res.id, 'agent:job_checker', { reason: 'job rejected' });
+  });
+}
+
+/** Verifier: checks the GSTIN shape, then hands the document check to a person (no paid GST API in v0.1). */
+async function verifier(svc: Services, task: Task) {
+  const org = svc.db.get<any>('SELECT * FROM organisations WHERE id = ?', task.payload.org_id);
+  if (!org || org.verification !== 'pending') return 'nothing to verify';
+  const notes: string[] = [];
+  if (org.gstin) notes.push(isValidGstin(org.gstin) ? `GSTIN ${org.gstin} has a valid format; check it on the GST portal` : `GSTIN ${org.gstin} has a bad format`);
+  if (org.registration_note) notes.push(`Registration given: ${org.registration_note}`);
+  const already = svc.db.get(`SELECT 1 FROM approvals WHERE kind = 'org_verification' AND status = 'pending' AND payload LIKE ?`, `%${org.id}%`);
+  if (!already) requestApproval(svc, 'org_verification', `Verify business: ${org.name}`, notes.join('. ') || 'No documents given', { org_id: org.id }, 'verifier');
+  return 'sent to approval queue';
+}
+
+/** Notifier: batches new-applicant alerts for employers and sends results to candidates. */
+async function notifier(svc: Services, task: Task) {
+  if (task.task_key.startsWith('new_applicants:')) {
+    const job = svc.db.get<any>('SELECT j.*, a.phone, a.id AS owner FROM jobs j JOIN organisations o ON o.id = j.org_id JOIN accounts a ON a.id = o.owner_account_id WHERE j.id = ?', task.payload.job_id);
+    if (!job?.phone) return 'no employer phone';
+    const n = svc.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM applications WHERE job_id = ? AND status = 'applied'`, job.id)!.n;
+    if (!n) return 'no new applicants';
+    const m = await svc.wa.send({ phone: job.phone, accountId: job.owner, kind: 'template', template: 'resumix_new_applicant', params: [job.title, String(n)] });
+    return `employer told about ${n} (${m.status})`;
+  }
+  if (task.task_key.startsWith('result:')) {
+    const app = svc.db.get<any>('SELECT ap.*, j.title, a.phone FROM applications ap JOIN jobs j ON j.id = ap.job_id JOIN accounts a ON a.id = ap.candidate_account_id WHERE ap.id = ?', task.payload.application_id);
+    if (!app?.phone) return 'candidate gone';
+    const m = await svc.wa.send({ phone: app.phone, accountId: app.candidate_account_id, kind: 'template', template: 'resumix_result', params: [app.title, task.payload.result] });
+    svc.db.run(`UPDATE interviews SET result_sent_at = ? WHERE application_id = ?`, svc.clock.now(), app.id);
+    return `result sent (${m.status})`;
+  }
+  return 'unknown notification';
+}
+
+/** Scheduler: interview reminders, result nudges, no-show credit release, AI interview expiry. */
+async function scheduler(svc: Services, task: Task) {
+  const kind = task.payload.kind;
+  if (kind === 'ai_interview_expire') {
+    const ai = svc.db.get<any>('SELECT * FROM ai_interviews WHERE id = ?', task.payload.ai_interview_id);
+    if (!ai || ai.status !== 'in_progress') return 'already finished';
+    svc.db.tx(() => {
+      svc.db.run(`UPDATE ai_interviews SET status = 'abandoned' WHERE id = ?`, ai.id);
+      if (ai.reservation_id) svc.wallet.release(ai.reservation_id, 'agent:scheduler', { reason: 'candidate did not take the AI interview' });
+    });
+    return 'expired, credits returned';
+  }
+  const iv = svc.db.get<any>(
+    `SELECT i.*, j.title, a.phone, o.owner_account_id, oa.phone AS employer_phone FROM interviews i JOIN jobs j ON j.id = i.job_id
+     JOIN organisations o ON o.id = j.org_id JOIN accounts a ON a.id = i.candidate_account_id JOIN accounts oa ON oa.id = o.owner_account_id WHERE i.id = ?`,
+    task.payload.interview_id,
+  );
+  if (!iv) return 'interview gone';
+  if (kind === 'reminder') {
+    if (iv.status !== 'booked' || !iv.phone) return 'not booked any more';
+    const m = await svc.wa.send({ phone: iv.phone, accountId: iv.candidate_account_id, kind: 'template', template: 'resumix_interview_reminder', params: [iv.title, fmtIst(iv.starts_at)] });
+    svc.db.run('UPDATE interviews SET reminder_sent_at = ? WHERE id = ?', svc.clock.now(), iv.id);
+    return `reminder ${m.status}`;
+  }
+  if (kind === 'result_nudge') {
+    if (iv.status !== 'booked') return 'result recorded';
+    svc.alert('info', 'scheduler', `No result recorded for the ${iv.title} interview on ${fmtIst(iv.starts_at)}. Employers promise a result within 7 days.`);
+    return 'nudged';
+  }
+  if (kind === 'noshow_release') {
+    if (iv.status !== 'no_show' || !iv.reservation_id) return 'nothing to release';
+    const r = svc.db.get<{ status: string }>('SELECT status FROM reservations WHERE id = ?', iv.reservation_id);
+    if (r?.status === 'reserved') svc.wallet.release(iv.reservation_id, 'agent:scheduler', { reason: 'candidate no-show' });
+    return 'no-show credits returned';
+  }
+  return 'unknown';
+}
+
+// ---- Growth department ------------------------------------------------------------------------
+
+/** Outreach drafter: finds candidates who asked for job alerts and drafts a send. Never sends on its own. */
+async function outreachDrafter(svc: Services, task: Task) {
+  const job = svc.db.get<any>('SELECT * FROM jobs WHERE id = ?', task.payload.job_id);
+  if (!job || job.status !== 'live') return 'job not live';
+  const skills = parseJson<string[]>(job.skills, []);
+  const rows = svc.db.all<{ account_id: string; phone: string; skills: string }>(
+    `SELECT c.account_id, a.phone, c.skills FROM cards c JOIN accounts a ON a.id = c.account_id
+     JOIN consents k ON k.account_id = a.id AND k.purpose = 'marketing' AND k.withdrawn_at IS NULL
+     WHERE a.status = 'active' AND LOWER(c.city) = LOWER(?) AND c.visibility = 'public'
+       AND a.id NOT IN (SELECT candidate_account_id FROM applications WHERE job_id = ?)`, job.city, job.id,
+  );
+  const matches = rows.filter((r) => !skills.length || parseJson<string[]>(r.skills, []).some((s) => skills.includes(s)));
+  if (!matches.length) return 'no matching candidates with alerts on';
+  const cost = matches.length * CATEGORY_COST_PAISE.marketing;
+  requestApproval(
+    svc, 'outreach_send', `Send job alert: ${job.title} in ${job.city}`,
+    `${matches.length} candidates asked for alerts and match. WhatsApp cost about ₹${(cost / 100).toFixed(2)}.`,
+    { job_id: job.id, account_ids: matches.slice(0, 1000).map((m) => m.account_id) }, 'outreach_drafter',
+  );
+  return `drafted alert to ${matches.length}`;
+}
+
+// ---- Operations department --------------------------------------------------------------------
+
+/** Ledger reconciler: daily expiry of old credits and a check that every wallet adds up. */
+async function reconciler(svc: Services) {
+  const expired = svc.wallet.expireLots();
+  const bad = svc.wallet.reconcile();
+  if (bad.length) svc.alert('critical', 'reconciler', `${bad.length} wallet(s) do not add up. Payments should be checked before any refunds.`);
+  // Reservations stuck for a week are released so credits are never held forever.
+  const stale = svc.db.all<{ id: string; action: string }>(`SELECT id, action FROM reservations WHERE status = 'reserved' AND created_at < ? AND action != 'interview_slot' AND action != 'job_post'`, svc.clock.now() - 7 * DAY);
+  for (const r of stale) svc.wallet.release(r.id, 'agent:reconciler', { reason: 'stale reservation' });
+  return `expired ${expired} lot(s), ${bad.length} mismatch(es), released ${stale.length} stale`;
+}
+
+/** Cost watchdog: watches WhatsApp and AI spend against the caps. */
+async function costWatchdog(svc: Services) {
+  const wa = svc.wa.spentToday();
+  const waCap = svc.cfg.caps.waDailyPaiseCap;
+  if (wa >= waCap * 0.8) svc.alert(wa >= waCap ? 'critical' : 'warn', 'cost_watchdog', `WhatsApp spend today is ₹${(wa / 100).toFixed(0)} of the ₹${waCap / 100} cap.`);
+  const ai = svc.db.get<{ s: number | null }>('SELECT SUM(cost_paise) AS s FROM agent_usage WHERE day = ?', istDayKey(svc.clock.now()))!.s ?? 0;
+  if (ai >= svc.cfg.ai.dailyPaiseCap * 0.8) svc.alert('warn', 'cost_watchdog', `AI spend today is ₹${(ai / 100).toFixed(0)} of the ₹${svc.cfg.ai.dailyPaiseCap / 100} cap.`);
+  return `wa ₹${(wa / 100).toFixed(2)}, ai ₹${(ai / 100).toFixed(2)}`;
+}
+
+/** Support agent: anything escalated and unanswered for a day becomes a warning. */
+async function supportAgent(svc: Services) {
+  const old = svc.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM support_tickets WHERE status = 'escalated' AND created_at < ?`, svc.clock.now() - DAY)!.n;
+  if (old) svc.alert('warn', 'support', `${old} support ticket(s) have waited more than a day for a person.`);
+  return `${old} overdue`;
+}
+
+/** Chief of Staff: writes the founder's morning brief from yesterday's numbers. */
+async function chiefOfStaff(svc: Services) {
+  const now = svc.clock.now();
+  const day = istDayKey(now);
+  const [y, m, d] = day.split('-').map(Number);
+  const todayStart = Date.UTC(y, m - 1, d) - IST_OFFSET_MIN * MIN;
+  const from = todayStart - DAY;
+  const n = (sql: string, ...p: unknown[]) => Number(svc.db.get<{ n: number }>(sql, ...p)?.n ?? 0);
+  const k = {
+    signups: n(`SELECT COUNT(*) AS n FROM accounts WHERE created_at >= ? AND created_at < ?`, from, todayStart),
+    applications: n(`SELECT COUNT(*) AS n FROM applications WHERE created_at >= ? AND created_at < ?`, from, todayStart),
+    interviews: n(`SELECT COUNT(*) AS n FROM interviews WHERE created_at >= ? AND created_at < ?`, from, todayStart),
+    hires: n(`SELECT COUNT(*) AS n FROM applications WHERE status = 'hired' AND updated_at >= ? AND updated_at < ?`, from, todayStart),
+    revenue: n(`SELECT COALESCE(SUM(amount_paise),0) AS n FROM payments WHERE status = 'captured' AND captured_at >= ? AND captured_at < ?`, from, todayStart),
+    approvals: n(`SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending'`),
+    critical: n(`SELECT COUNT(*) AS n FROM alerts WHERE level = 'critical' AND ack_at IS NULL`),
+    tickets: n(`SELECT COUNT(*) AS n FROM support_tickets WHERE status = 'escalated'`),
+  };
+  const lines = [
+    `Yesterday: ${k.signups} sign-ups, ${k.applications} applications, ${k.interviews} interviews booked, ${k.hires} hires, ₹${(k.revenue / 100).toLocaleString('en-IN')} in packs.`,
+    k.approvals ? `${k.approvals} item(s) wait for your approval.` : 'Nothing waits for your approval.',
+    k.critical ? `${k.critical} critical alert(s) are open.` : 'No critical alerts.',
+    k.tickets ? `${k.tickets} support ticket(s) need a person.` : '',
+  ].filter(Boolean);
+  svc.db.run(`INSERT OR REPLACE INTO briefs (id, day, body, created_at) VALUES (?, ?, ?, ?)`, `brf_${day}`, day, lines.join('\n'), now);
+  return 'brief written';
+}
+
+export const AGENTS: AgentDef[] = [
+  { name: 'chief_of_staff', title: 'Chief of Staff', department: 'Office of the founder', director: 'Founder', description: 'Writes the 8 AM brief: yesterday in numbers, approvals and alerts.', dailyActions: 5, dailyPaise: 2000, schedule: 'daily@8', run: chiefOfStaff },
+  { name: 'screener', title: 'Screener', department: 'Hiring', director: 'Chief of Staff', description: 'Scores each applicant 0-100 with 3 reasons. Never sees photo, gender, age, religion, caste or marital status.', dailyActions: 5000, dailyPaise: 30000, run: screener },
+  { name: 'job_checker', title: 'Job checker', department: 'Trust and safety', director: 'Chief of Staff', description: 'Holds posts that ask candidates for money, hide contact details or have odd pay. Waits for business verification.', dailyActions: 2000, dailyPaise: 5000, run: jobChecker },
+  { name: 'verifier', title: 'Business verifier', department: 'Trust and safety', director: 'Chief of Staff', description: 'Checks GSTIN format and sends each business to the founder to confirm.', dailyActions: 500, dailyPaise: 0, run: verifier },
+  { name: 'notifier', title: 'Notifier', department: 'Hiring', director: 'Chief of Staff', description: 'Tells employers about new applicants (batched) and candidates about results.', dailyActions: 10000, dailyPaise: 0, run: notifier },
+  { name: 'scheduler', title: 'Interview scheduler', department: 'Hiring', director: 'Chief of Staff', description: 'Sends 3 interview reminders, nudges for results, returns credits after no-shows.', dailyActions: 10000, dailyPaise: 0, run: scheduler },
+  { name: 'outreach_drafter', title: 'Outreach drafter', department: 'Growth', director: 'Chief of Staff', description: 'Drafts job alerts for candidates who opted in. Every send waits for the founder.', dailyActions: 500, dailyPaise: 0, run: outreachDrafter },
+  { name: 'support', title: 'Support agent', department: 'Operations', director: 'Chief of Staff', description: 'Answers common questions with approved text and escalates money and complaints.', dailyActions: 50, dailyPaise: 0, schedule: 'hourly', run: supportAgent },
+  { name: 'reconciler', title: 'Ledger reconciler', department: 'Finance', director: 'Chief of Staff', description: 'Expires old credits, checks every wallet adds up, releases stale holds.', dailyActions: 5, dailyPaise: 0, schedule: 'daily@2', run: reconciler },
+  { name: 'cost_watchdog', title: 'Cost watchdog', department: 'Finance', director: 'Chief of Staff', description: 'Warns at 80% of the WhatsApp and AI daily caps.', dailyActions: 50, dailyPaise: 0, schedule: 'hourly', run: costWatchdog },
+];
+
+// ---- Approval decisions (admin only) ----------------------------------------------------------
+
+export async function decideApproval(svc: Services, id: string, approve: boolean, adminId: string, note = '') {
+  const a = svc.db.get<{ id: string; kind: string; payload: string; status: string }>('SELECT * FROM approvals WHERE id = ?', id);
+  if (!a) throw notFound('Approval not found');
+  if (a.status !== 'pending') throw conflict('decided', 'Already decided');
+  const p = parseJson<any>(a.payload, {});
+  const now = svc.clock.now();
+  let outcome = approve ? 'approved' : 'rejected';
+  switch (a.kind) {
+    case 'org_verification': {
+      svc.db.run(`UPDATE organisations SET verification = ?, verify_note = ?, verified_at = ? WHERE id = ?`, approve ? 'verified' : 'rejected', note || null, approve ? now : null, p.org_id);
+      const jobs = svc.db.all<{ id: string }>(`SELECT id FROM jobs WHERE org_id = ? AND status = 'review'`, p.org_id);
+      for (const j of jobs) {
+        if (approve) svc.enqueue('job_checker', `check:${j.id}:${now}`, { job_id: j.id });
+        else rejectJob(svc, j.id, 'Business could not be verified');
+      }
+      break;
+    }
+    case 'job_review':
+      if (approve) publishJob(svc, p.job_id);
+      else rejectJob(svc, p.job_id, note || 'This post does not meet Resumix rules');
+      break;
+    case 'task_failed':
+      if (approve) svc.db.run(`UPDATE agent_tasks SET status = 'pending', attempts = 0, run_after = ?, updated_at = ? WHERE id = ?`, now, now, p.task_id);
+      else {
+        svc.db.run(`UPDATE agent_tasks SET status = 'cancelled', updated_at = ? WHERE id = ?`, now, p.task_id);
+        if (String(p.task_key).startsWith('screen:')) {
+          const res = svc.db.get<{ id: string; status: string }>('SELECT id, status FROM reservations WHERE idem_key = ?', p.task_key);
+          if (res?.status === 'reserved') svc.wallet.release(res.id, adminId, { reason: 'screen failed' });
+          svc.db.run(`UPDATE applications SET screen_status = 'failed' WHERE id = ?`, String(p.task_key).split(':')[1]);
+        }
+      }
+      break;
+    case 'outreach_send':
+      if (approve) {
+        const job = svc.db.get<any>('SELECT * FROM jobs WHERE id = ?', p.job_id);
+        let sent = 0;
+        for (const accId of p.account_ids ?? []) {
+          const acc = svc.db.get<{ phone: string }>(`SELECT phone FROM accounts WHERE id = ? AND status = 'active'`, accId);
+          if (!acc?.phone || !job) continue;
+          const m = await svc.wa.send({ phone: acc.phone, accountId: accId, kind: 'template', template: 'resumix_job_alert', params: [job.title, job.city, `₹${job.salary_min.toLocaleString('en-IN')}-${job.salary_max.toLocaleString('en-IN')}`] });
+          if (m.status !== 'blocked') sent++;
+        }
+        outcome = `approved, ${sent} queued`;
+      }
+      break;
+    case 'refund':
+      if (approve) svc.wallet.release(p.reservation_id, adminId, { allowCaptured: true, reason: note || 'refund approved by founder' });
+      break;
+  }
+  svc.db.run(`UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ?`, approve ? 'approved' : 'rejected', adminId, now, note || null, id);
+  svc.db.run(`UPDATE agents SET status = 'idle' WHERE status = 'needs_human' AND name NOT IN (SELECT agent FROM agent_tasks WHERE status = 'needs_human')`);
+  return { ok: true, outcome };
+}
+
+export const _patterns = { SCAM_PATTERNS, CONTACT_PATTERN };
