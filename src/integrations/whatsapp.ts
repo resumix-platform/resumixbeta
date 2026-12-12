@@ -44,6 +44,12 @@ export type OutMessage = {
 };
 
 const WINDOW_MS = 24 * HOUR;
+/** Network errors, 429 and 5xx are tried again after 1, 5 and 30 minutes, then marked failed. */
+export const RETRY_BACKOFF_MS = [1 * MIN, 5 * MIN, 30 * MIN];
+/** A held reply older than this is stale (an interview time may have passed), so it is not sent. */
+export const HELD_REPLY_MAX_AGE_MS = 24 * HOUR;
+/** A message held for a pending template is still sent if Meta approves it within this time. */
+export const HELD_TEMPLATE_MAX_AGE_MS = 3 * DAY;
 
 export function normButtons(buttons: (string | Button)[] = []): Button[] {
   return buttons.slice(0, 3).map((b, i) => (typeof b === 'string' ? { id: `b${i + 1}`, title: b } : b)).map((b) => ({ id: b.id.slice(0, 256), title: b.title.slice(0, 20) }));
@@ -64,6 +70,7 @@ export type MessageRow = {
   error: string | null;
   cost_paise: number;
   send_after: number | null;
+  attempts?: number;
   created_at: number;
 };
 
@@ -202,14 +209,91 @@ export class WhatsApp {
         body: JSON.stringify(body),
       });
       const data: any = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        this.db.run(`UPDATE messages SET status = 'failed', error = ? WHERE id = ?`, JSON.stringify(data?.error ?? res.status).slice(0, 500), row.id);
-        return;
-      }
-      this.db.run(`UPDATE messages SET status = 'sent', wa_message_id = ?, cost_paise = ? WHERE id = ?`, data?.messages?.[0]?.id ?? null, cost, row.id);
+      if (!res.ok) return this.failed(row, JSON.stringify(data?.error ?? res.status), res.status === 429 || res.status >= 500);
+      this.db.run(`UPDATE messages SET status = 'sent', wa_message_id = ?, cost_paise = ?, error = NULL WHERE id = ?`, data?.messages?.[0]?.id ?? null, cost, row.id);
     } catch (e: any) {
-      this.db.run(`UPDATE messages SET status = 'failed', error = ? WHERE id = ?`, String(e?.message ?? e).slice(0, 500), row.id);
+      this.failed(row, String(e?.message ?? e), true);
     }
+  }
+
+  /** A failed delivery: try again later if the error may pass (network, 429, 5xx), else give up. */
+  private failed(row: MessageRow, error: string, retryable: boolean) {
+    const attempts = (row.attempts ?? 0) + 1;
+    const err = error.slice(0, 500);
+    if (retryable && attempts <= RETRY_BACKOFF_MS.length) {
+      this.db.run(`UPDATE messages SET status = 'queued', attempts = ?, error = ?, send_after = ? WHERE id = ?`, attempts, err, this.clock.now() + RETRY_BACKOFF_MS[attempts - 1], row.id);
+      return;
+    }
+    this.db.run(`UPDATE messages SET status = 'failed', attempts = ?, error = ? WHERE id = ?`, attempts, err, row.id);
+    this.onAlert('warn', `WhatsApp message to ...${row.phone.slice(-4)} failed after ${attempts} ${attempts === 1 ? 'try' : 'tries'}: ${err.slice(0, 120)}`);
+  }
+
+  /** Founder retry of one failed message from the admin panel. */
+  async retry(id: string): Promise<MessageRow | null> {
+    const row = this.db.get<MessageRow>(`SELECT * FROM messages WHERE id = ? AND direction = 'out' AND status = 'failed'`, id);
+    if (!row) return null;
+    this.db.run(`UPDATE messages SET status = 'queued', attempts = 0, send_after = ? WHERE id = ?`, this.clock.now(), id);
+    await this.deliver({ ...row, attempts: 0 });
+    return this.db.get<MessageRow>('SELECT * FROM messages WHERE id = ?', id)!;
+  }
+
+  /**
+   * The person just wrote, so the 24-hour window is open: send what was held for them as replies,
+   * with the same words and buttons. Held messages older than a day are stale and marked expired.
+   */
+  async releaseHeld(phone: string): Promise<{ sent: number; expired: number }> {
+    const out = { sent: 0, expired: 0 };
+    if (!this.windowOpen(phone)) return out;
+    const now = this.clock.now();
+    const held = this.db.all<MessageRow>(`SELECT * FROM messages WHERE phone = ? AND direction = 'out' AND status = 'held' ORDER BY created_at, rowid`, phone);
+    for (const row of held) {
+      if (now - row.created_at > HELD_REPLY_MAX_AGE_MS) {
+        this.db.run(`UPDATE messages SET status = 'expired' WHERE id = ?`, row.id);
+        out.expired++;
+        continue;
+      }
+      if (this.sentLastHour(phone) >= this.cfg.caps.waMessagesPerHourPerAccount) break;
+      const p = JSON.parse(row.payload ?? '{}');
+      const tpl = row.template ? TEMPLATES[row.template] : undefined;
+      const buttons = row.kind === 'template' && tpl ? normButtons(tpl.buttons.map((title, i) => ({ id: p.buttonIds?.[i] ?? `b${i + 1}`, title }))) : p.buttons ?? [];
+      const payload = JSON.stringify({ ...p, buttons });
+      this.db.run(`UPDATE messages SET kind = 'reply', category = 'service', status = 'queued', error = NULL, send_after = ?, payload = ? WHERE id = ?`, now, payload, row.id);
+      await this.deliver({ ...row, kind: 'reply', category: 'service', payload });
+      out.sent++;
+    }
+    return out;
+  }
+
+  /** Meta approved a template that was pending: send what was held for it, if still fresh. */
+  async releaseTemplate(name: string): Promise<{ approved: boolean; sent: number; queued: number; blocked: number; expired: number }> {
+    const out = { approved: isApproved(name, this.cfg.whatsapp.extraApproved), sent: 0, queued: 0, blocked: 0, expired: 0 };
+    if (!out.approved) return out;
+    const now = this.clock.now();
+    const held = this.db.all<MessageRow>(`SELECT * FROM messages WHERE template = ? AND direction = 'out' AND status = 'held' AND error = 'template_pending' ORDER BY created_at, rowid`, name);
+    for (const row of held) {
+      if (now - row.created_at > HELD_TEMPLATE_MAX_AGE_MS) {
+        this.db.run(`UPDATE messages SET status = 'expired' WHERE id = ?`, row.id);
+        out.expired++;
+      } else if (row.category === 'marketing' && !this.hasConsent(row.account_id, 'marketing')) {
+        this.db.run(`UPDATE messages SET status = 'blocked', error = 'no_marketing_consent' WHERE id = ?`, row.id);
+        out.blocked++;
+      } else if (row.category !== 'authentication' && inQuietHours(now)) {
+        this.db.run(`UPDATE messages SET status = 'queued', error = NULL, send_after = ? WHERE id = ?`, quietHoursEnd(now), row.id);
+        out.queued++;
+      } else {
+        this.db.run(`UPDATE messages SET status = 'queued', error = NULL, send_after = ? WHERE id = ?`, now, row.id);
+        await this.deliver(row);
+        out.sent++;
+      }
+    }
+    return out;
+  }
+
+  /** Held messages grouped by reason and template, for the admin panel. */
+  heldSummary() {
+    return this.db.all<{ error: string; template: string | null; n: number; oldest: number }>(
+      `SELECT error, template, COUNT(*) AS n, MIN(created_at) AS oldest FROM messages WHERE direction = 'out' AND status = 'held' GROUP BY error, template ORDER BY n DESC`,
+    );
   }
 
   /** Record an inbound message. Returns false if this WhatsApp message id was already seen. */

@@ -6,7 +6,7 @@ import type { Services } from '../services.ts';
 import type { Account } from '../domain/accounts.ts';
 import type { Button, List } from '../integrations/whatsapp.ts';
 import { applicants, addSlots, bookForCandidate, listSlots, quoteAction, unlockCard } from '../domain/hiring.ts';
-import { employerCardView, type OrgRow } from '../domain/profiles.ts';
+import { activeWorkspace, employerCardView, type OrgRow } from '../domain/profiles.ts';
 import { notFound } from '../lib/http.ts';
 import { parseJson } from '../db/db.ts';
 import { DAY, IST_OFFSET_MIN, MIN, fmtIst } from '../lib/time.ts';
@@ -18,10 +18,18 @@ export type Say = (body: string, buttons?: (string | Button)[], list?: List) => 
 
 type OwnedApp = { id: string; job_id: string; card_id: string; status: string; title: string; screen_score: number | null; screen_reasons: string | null; candidate_account_id: string; candidate_phone: string };
 
-export function employerOrg(svc: Services, emp: Account | null): OrgRow {
-  // An agency pays from its own agency wallet; its client workspaces are never picked here.
+/** Who pays: the employer's business, or the agency itself (its client workspaces share its wallet). */
+export function payerOrg(svc: Services, emp: Account | null): OrgRow {
   const kind = emp?.type === 'employer' ? 'employer' : emp?.type === 'agency' ? 'agency' : null;
   const org = kind ? svc.db.get<OrgRow>('SELECT * FROM organisations WHERE owner_account_id = ? AND kind = ?', emp!.id, kind) : undefined;
+  if (!org) throw notFound('Business not found');
+  return org;
+}
+
+export function employerOrg(svc: Services, emp: Account | null): OrgRow {
+  // An agency hires inside the client workspace it is working in; it pays from the agency wallet.
+  const org = emp?.type === 'employer' ? svc.db.get<OrgRow>(`SELECT * FROM organisations WHERE owner_account_id = ? AND kind = 'employer'`, emp.id)
+    : emp?.type === 'agency' ? (activeWorkspace(svc, emp) as OrgRow | undefined) : undefined;
   if (!org) throw notFound('Application not found');
   return org;
 }
@@ -40,8 +48,8 @@ export const shortName = (n: string | null) => (n ?? 'Candidate').slice(0, 24);
 
 /** Jobs list for an employer who taps Hire staff and already has jobs. */
 export function jobsMenu(svc: Services, emp: Account, say: Say): boolean {
-  const org = svc.db.get<OrgRow>('SELECT * FROM organisations WHERE owner_account_id = ?', emp.id);
-  if (!org) return false;
+  let org: OrgRow;
+  try { org = employerOrg(svc, emp); } catch { return false; }
   const jobs = svc.db.all<{ id: string; title: string; status: string; n: number }>(
     `SELECT j.id, j.title, j.status, (SELECT COUNT(*) FROM applications ap WHERE ap.job_id = j.id AND ap.status IN ('applied','shortlisted','invited') AND ap.employer_skipped_at IS NULL) AS n
      FROM jobs j WHERE j.org_id = ? AND j.status IN ('live','review','paused') ORDER BY j.created_at DESC LIMIT 9`, org.id,

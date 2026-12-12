@@ -59,12 +59,18 @@ export class Wallet {
     this.clock = clock;
   }
 
+  /** An agency's client workspaces spend from the agency's own wallet. Any other id is its own wallet. */
+  walletOf(id: string): string {
+    return this.db.get<{ p: string | null }>(`SELECT parent_org_id AS p FROM organisations WHERE id = ? AND kind = 'client'`, id)?.p ?? id;
+  }
+
   grant(
     walletId: string,
     bucket: Bucket,
     credits: number,
     opts: { source: string; actor: string; ref?: string; expiresAt?: number },
   ): string {
+    walletId = this.walletOf(walletId);
     if (!Number.isInteger(credits) || credits <= 0) throw new Error('grant must be a positive integer');
     const now = this.clock.now();
     const expiresAt =
@@ -82,6 +88,7 @@ export class Wallet {
   }
 
   balance(walletId: string) {
+    walletId = this.walletOf(walletId);
     const now = this.clock.now();
     const rows = this.db.all<{ bucket: Bucket; total: number }>(
       `SELECT bucket, SUM(remaining) AS total FROM credit_lots
@@ -147,6 +154,7 @@ export class Wallet {
     action: Action,
     opts: { idemKey: string; actor: string; ref?: string; units?: number; creditsPerUnit?: number },
   ): Reservation {
+    walletId = this.walletOf(walletId);
     const units = opts.units ?? 1;
     return this.db.tx(() => {
       const existing = this.getByKey(opts.idemKey);
@@ -288,6 +296,7 @@ export class Wallet {
   }
 
   history(walletId: string, limit = 50) {
+    walletId = this.walletOf(walletId);
     return this.db.all(
       `SELECT id, bucket, amount, reason, ref, actor, created_at FROM ledger_entries
        WHERE wallet_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,

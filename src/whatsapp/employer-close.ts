@@ -11,14 +11,14 @@ import { GST_RATE, NO_SHOW_RELEASE_HOURS, PACKS, packById, rupees } from '../dom
 import { HttpError, notFound } from '../lib/http.ts';
 import { parseJson } from '../db/db.ts';
 import { HOUR, MIN, fmtIst } from '../lib/time.ts';
-import { BOOK_ALL_MAX, WINDOWS, dayWord, employerOrg, shortName, timeTitle, windowStart, type Say } from './employer-cards.ts';
+import { BOOK_ALL_MAX, WINDOWS, dayWord, employerOrg, payerOrg, shortName, timeTitle, windowStart, type Say } from './employer-cards.ts';
 
 // ---- Credits -----------------------------------------------------------------------------------
 
 const withGst = (paise: number) => paise + Math.round(paise * GST_RATE);
 
 export function payPacks(svc: Services, emp: Account, say: Say) {
-  const org = employerOrg(svc, emp);
+  const org = payerOrg(svc, emp);
   const bal = svc.wallet.balance(org.id).total;
   say(`Buy credits for ${org.name}. 1 credit is ₹1 before 18% GST, and credits last 12 months. Balance now: ${bal} credits.`, undefined, {
     button: 'See packs',
@@ -27,7 +27,7 @@ export function payPacks(svc: Services, emp: Account, say: Say) {
 }
 
 export async function payPack(svc: Services, emp: Account, packId: string, say: Say) {
-  const org = employerOrg(svc, emp);
+  const org = payerOrg(svc, emp);
   if (!packById(packId)) throw notFound('Pack not found');
   svc.limit(`paylink:${emp.id}`, 10, HOUR);
   const o = await svc.payments.createOrder(org.id, packId);
@@ -42,7 +42,7 @@ export async function payPack(svc: Services, emp: Account, packId: string, say: 
 }
 
 export function payBalance(svc: Services, emp: Account, say: Say) {
-  const org = employerOrg(svc, emp);
+  const org = payerOrg(svc, emp);
   const b = svc.wallet.balance(org.id);
   const q = b.quotas as Record<string, { left: number }>;
   const exp = b.next_expiry ? ` ${b.next_expiry.credits} of them expire on ${fmtIst(b.next_expiry.at).split(',')[0]}.` : '';
@@ -57,7 +57,8 @@ export function payBalance(svc: Services, emp: Account, say: Say) {
 type JobLite = { id: string; title: string; status: string };
 
 function ownedJob(svc: Services, emp: Account | null, jobId: string): JobLite {
-  const org = emp?.type === 'employer' ? svc.db.get<{ id: string }>('SELECT id FROM organisations WHERE owner_account_id = ?', emp.id) : undefined;
+  let org: { id: string } | undefined;
+  try { org = employerOrg(svc, emp); } catch { org = undefined; }
   const j = org && svc.db.get<JobLite>('SELECT id, title, status FROM jobs WHERE id = ? AND org_id = ?', jobId, org.id);
   if (!j) throw notFound('Job not found');
   return j;

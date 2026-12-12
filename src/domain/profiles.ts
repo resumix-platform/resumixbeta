@@ -145,9 +145,24 @@ export type OrgRow = {
 
 const GSTIN_RE = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 
+/** The client workspace an agency is working in now, checked to be one of its own. */
+export function activeWorkspace(svc: Services, a: Account): OrgRow | undefined {
+  return svc.db.get<OrgRow>(
+    `SELECT o.* FROM active_workspace w JOIN organisations o ON o.id = w.org_id
+     JOIN organisations ag ON ag.id = o.parent_org_id AND ag.owner_account_id = ? AND ag.kind = 'agency'
+     WHERE w.account_id = ? AND o.kind = 'client'`, a.id, a.id,
+  );
+}
+
+/** The business an employer hires for. For an agency, the client workspace it is working in. */
 export function orgFor(svc: Services, a: Account): OrgRow {
+  if (a.type === 'agency') {
+    const ws = activeWorkspace(svc, a);
+    if (!ws) throw badRequest('no_workspace', 'Pick a client first: send CLIENTS.');
+    return ws;
+  }
   if (a.type !== 'employer') throw forbidden('Only employer accounts can do this');
-  const o = svc.db.get<OrgRow>('SELECT * FROM organisations WHERE owner_account_id = ?', a.id);
+  const o = svc.db.get<OrgRow>(`SELECT * FROM organisations WHERE owner_account_id = ? AND kind = 'employer'`, a.id);
   if (!o) throw badRequest('no_business', 'Add your business details first');
   return o;
 }

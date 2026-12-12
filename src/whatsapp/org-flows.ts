@@ -12,7 +12,7 @@ import {
 import { bulkQuote, bulkScreen, clientReport, earnings, useWorkspace, workspace, workspaces } from '../domain/agency.ts';
 import { parseJson } from '../db/db.ts';
 import { notFound } from '../lib/http.ts';
-import { employerOrg, type Say } from './employer-cards.ts';
+import { employerOrg, jobsMenu, type Say } from './employer-cards.ts';
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
@@ -141,7 +141,21 @@ export function wsAction(svc: Services, a: Account | null, verb: string, a1: str
   const menu = (id: string) => [{ id: `ws:screen:${id}`, title: 'Bulk screen' }, { id: `ws:report:${id}`, title: 'Client report' }, { id: 'ws:list', title: 'Switch client' }];
   if (verb === 'use') {
     const u = useWorkspace(svc, a!, a1);
-    return say(`${u.ws.name}: ${plural(u.live, 'live job')}, ${plural(u.applicants, 'applicant')}.`, menu(u.ws.id));
+    return say(`${u.ws.name}: ${plural(u.live, 'live job')}, ${plural(u.applicants, 'applicant')}. Everything you do now is for ${u.ws.name}.`, undefined, {
+      button: 'Work on it',
+      rows: [
+        { id: `ws:jobs:${u.ws.id}`, title: 'Jobs and candidates' },
+        { id: 'emp:newjob', title: 'Post a job' },
+        { id: `ws:screen:${u.ws.id}`, title: 'Bulk screen' },
+        { id: `ws:report:${u.ws.id}`, title: 'Client report' },
+        { id: 'ws:list', title: 'Switch client' },
+      ],
+    });
+  }
+  if (verb === 'jobs') {
+    const u = useWorkspace(svc, a!, a1);
+    if (jobsMenu(svc, a!, say)) return;
+    return say(`${u.ws.name} has no live jobs yet.`, [{ id: 'emp:newjob', title: 'Post a job' }, { id: 'ws:list', title: 'Switch client' }]);
   }
   if (verb === 'screen') {
     const q = bulkQuote(svc, a!, a1);

@@ -522,6 +522,11 @@ CREATE TABLE payouts (
   UNIQUE (partner_org_id, period)
 );
 `,
+  // 9: delivery retries for WhatsApp messages
+  `
+ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX messages_held ON messages(status, phone, created_at);
+`,
 ];
 
 export function migrate(db: Db) {

@@ -417,7 +417,11 @@ export async function decideApproval(svc: Services, id: string, approve: boolean
         if (String(p.task_key).startsWith('screen:')) {
           const res = svc.db.get<{ id: string; status: string }>('SELECT id, status FROM reservations WHERE idem_key = ?', p.task_key);
           if (res?.status === 'reserved') svc.wallet.release(res.id, adminId, { reason: 'screen failed' });
-          svc.db.run(`UPDATE applications SET screen_status = 'failed' WHERE id = ?`, String(p.task_key).split(':')[1]);
+          const appId = String(p.task_key).split(':')[1];
+          svc.db.run(`UPDATE applications SET screen_status = 'failed' WHERE id = ?`, appId);
+          // A bulk screen waits for every resume; a failed one must not leave the batch stuck.
+          const batch = svc.db.get<{ batch_id: string }>('SELECT batch_id FROM screen_batch_items WHERE application_id = ?', appId);
+          if (batch) await finishBatchIfDone(svc, batch.batch_id);
         }
       }
       break;

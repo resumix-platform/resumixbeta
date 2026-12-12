@@ -13,6 +13,7 @@ import { parseJson } from '../db/db.ts';
 import { normalizePhone } from '../domain/accounts.ts';
 import { setupOrg } from '../domain/campus.ts';
 import { addWorkspace, runPayouts, setReferrer } from '../domain/agency.ts';
+import { readiness } from '../domain/readiness.ts';
 
 function todayStart(now: number) {
   const [y, m, d] = istDayKey(now).split('-').map(Number);
@@ -268,6 +269,33 @@ export function adminRoutes(r: Router<Services>) {
     const replies = await handleInbound(s, { phone, name: b.name, kind, text: b.text ?? '', actionId: b.action_id, simulatedFileText: b.file_text, filename: 'resume.txt' });
     await runDue(s, AGENTS);
     return json({ replies });
+  });
+  /** Messages waiting for a pending template or for the person to write, grouped. */
+  r.get('/api/admin/messages/held', async (ctx) => {
+    await admin(ctx);
+    const s = ctx.env;
+    return json({
+      groups: s.wa.heldSummary(),
+      items: s.db.all(`SELECT id, phone, template, error, body, created_at FROM messages WHERE direction = 'out' AND status = 'held' ORDER BY created_at DESC LIMIT 100`),
+    });
+  });
+  /** Meta approved a template (added to WA_TEMPLATES_APPROVED): send what was held for it. */
+  r.post('/api/admin/messages/held/release', async (ctx) => {
+    await admin(ctx);
+    const b = requireFields(await body(ctx), { template: 'string' });
+    const r2 = await ctx.env.wa.releaseTemplate(b.template);
+    if (!r2.approved) throw badRequest('not_approved', `${b.template} is not approved yet. Add it to WA_TEMPLATES_APPROVED once Meta approves it.`);
+    return json(r2);
+  });
+  r.post('/api/admin/messages/:id/retry', async (ctx) => {
+    await admin(ctx);
+    const m = await ctx.env.wa.retry(ctx.params.id);
+    if (!m) throw notFound('No failed message with that id');
+    return json({ message: m });
+  });
+  r.get('/api/admin/readiness', async (ctx) => {
+    await admin(ctx);
+    return json(readiness(ctx.env));
   });
   r.post('/api/admin/messages/dispatch', async (ctx) => {
     await admin(ctx);

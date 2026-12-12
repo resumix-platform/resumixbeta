@@ -61,6 +61,30 @@ export function useWorkspace(svc: Services, a: Account, wsId: string) {
   return { ws, live: s.live, applicants: s.applicants };
 }
 
+/** A tap on a job, application, interview or offer of one of the agency's clients moves the agency into that client. */
+export function focusFromIds(svc: Services, a: Account, ids: string[]) {
+  for (const id of ids) {
+    if (!id) continue;
+    const row = svc.db.get<{ org_id: string }>(
+      `SELECT org_id FROM jobs WHERE id = ?1
+       UNION ALL SELECT j.org_id FROM applications ap JOIN jobs j ON j.id = ap.job_id WHERE ap.id = ?1
+       UNION ALL SELECT j.org_id FROM interviews iv JOIN jobs j ON j.id = iv.job_id WHERE iv.id = ?1
+       UNION ALL SELECT org_id FROM offers WHERE id = ?1 LIMIT 1`, id,
+    );
+    if (!row) continue;
+    const mine = svc.db.get(
+      `SELECT 1 FROM organisations o JOIN organisations ag ON ag.id = o.parent_org_id WHERE o.id = ? AND o.kind = 'client' AND ag.owner_account_id = ? AND ag.kind = 'agency'`, row.org_id, a.id,
+    );
+    if (mine) {
+      svc.db.run(
+        `INSERT INTO active_workspace (account_id, org_id, updated_at) VALUES (?, ?, ?) ON CONFLICT (account_id) DO UPDATE SET org_id = excluded.org_id, updated_at = excluded.updated_at`,
+        a.id, row.org_id, svc.clock.now(),
+      );
+    }
+    return;
+  }
+}
+
 // ---- Bulk screening ----------------------------------------------------------------------------
 
 const unscreened = (svc: Services, wsId: string) =>

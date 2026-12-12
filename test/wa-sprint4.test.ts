@@ -243,7 +243,7 @@ test('agency switches client workspace, bulk screens at 5 credits a resume and g
   const rows = JSON.parse(lastOut(t, AGY).payload).list.rows;
   assert.deepEqual(rows.map((r: any) => r.title), ['Kumar Traders', 'Lakshmi Silks']);
   assert.match(await ag('Kumar Traders', rows[0].id), /Kumar Traders: 1 live job, 2 applicants/);
-  assert.deepEqual(ids(lastOut(t, AGY)), [`ws:screen:${a.id}`, `ws:report:${a.id}`, 'ws:list']);
+  assert.deepEqual(ids(lastOut(t, AGY)), [`ws:jobs:${a.id}`, 'emp:newjob', `ws:screen:${a.id}`, `ws:report:${a.id}`, 'ws:list']);
 
   const q = await ag('Bulk screen', `ws:screen:${a.id}`);
   assert.match(q, /Screen 2 resumes for 10 credits\? Balance: 100 credits/);

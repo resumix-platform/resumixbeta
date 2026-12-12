@@ -1,10 +1,11 @@
 // The WhatsApp conversation. One state machine per phone number, stored in wa_sessions.
 // English with a Tamil greeting (decided 11 Dec). Replies are free-form because the person wrote
 // to us in the last 24 hours; anything proactive uses approved templates elsewhere.
+import { focusFromIds } from '../domain/agency.ts';
 import { agencyMenu, campusAction, campusCommand, collegeAction, collegeMenu, driveAction, joinCommand, partnerAction, reportAction, wsAction } from './org-flows.ts';
 import type { Services } from '../services.ts';
 import { findOrCreateAccount, setConsent, type Account } from '../domain/accounts.ts';
-import { attachResume, updateCard, upsertOrg } from '../domain/profiles.ts';
+import { attachResume, orgFor, updateCard, upsertOrg } from '../domain/profiles.ts';
 import { apply, createJob, myApplications, searchJobs } from '../domain/hiring.ts';
 import { openTicket } from '../domain/support.ts';
 import { deleteAccount } from '../domain/accounts.ts';
@@ -104,6 +105,8 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
   let acct = svc.db.get<Account>(`SELECT * FROM accounts WHERE phone = ? AND status = 'active'`, phone) ?? null;
   const contact = getContact(svc, phone, acct?.id ?? null);
   const now = svc.clock.now();
+  // The person wrote, so what was held for them (pending template or closed window) can go now.
+  await svc.wa.releaseHeld(phone);
 
   // During a handoff a person answers; the bot stays quiet unless asked back with MENU.
   if (contact.handoff_until && contact.handoff_until > now) {
@@ -209,6 +212,8 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
 async function onAction(svc: Services, m: InboundMsg, id: string, acct: Account | null, s: Session, say: Say, setAcct: (a: Account) => void) {
   const [kind, verb, a1, a2] = id.split(':');
   const phone = m.phone.replace(/\D/g, '');
+  // An agency tapping a client's job, card, interview or offer works inside that client.
+  if (acct?.type === 'agency' && /^(emp|card|slotwin|bookallwin|res|rate|offer)$/.test(kind)) focusFromIds(svc, acct, [a1, verb]);
   if (kind === 'role') {
     if (verb === 'job' || verb === 'hire') {
       s.state = 'menu';
@@ -376,7 +381,7 @@ async function onState(
     case 'emp_salary': {
       const nums = text.replace(/[,₹\s]/g, '').match(/(\d+)(?:k)?(?:-|to)(\d+)(?:k)?/i);
       if (!nums) return say('Please send it like 15000-20000.');
-      const org = svc.db.get<{ city: string | null; area: string | null }>('SELECT city, area FROM organisations WHERE owner_account_id = ?', acct!.id)!;
+      const org = orgFor(svc, acct!);
       const job = await createJob(svc, acct!, { title: s.data.job_title, city: org.city, area: org.area, salary_min: Number(nums[1]), salary_max: Number(nums[2]) });
       s.state = 'menu';
       s.data = {};
