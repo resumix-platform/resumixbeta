@@ -23,7 +23,14 @@ export class Payments {
     this.db = db; this.clock = clock; this.cfg = cfg; this.wallet = wallet; this.fetchImpl = fetchImpl;
   }
 
+  /** Called inside the capture transaction after credits are granted (the receipt is queued here). */
+  onGranted: (p: PaymentRow) => void = () => {};
+
   get enabled() { return this.cfg.razorpay.enabled; }
+
+  get(id: string) {
+    return this.db.get<PaymentRow>('SELECT * FROM payments WHERE id = ?', id);
+  }
 
   /** Create an order for a pack. Price shown includes 18% GST. */
   async createOrder(walletId: string, packId: string) {
@@ -86,7 +93,9 @@ export class Payments {
         gatewayPaymentId, this.clock.now(), p.id,
       );
       this.wallet.grant(p.wallet_id, 'paid', p.credits, { source: `pack:${p.pack}`, actor, ref: p.id });
-      return { granted: true, payment: this.db.get<PaymentRow>('SELECT * FROM payments WHERE id = ?', p.id)! };
+      const paid = this.db.get<PaymentRow>('SELECT * FROM payments WHERE id = ?', p.id)!;
+      this.onGranted(paid);
+      return { granted: true, payment: paid };
     });
   }
 

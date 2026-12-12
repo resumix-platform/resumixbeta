@@ -5,6 +5,7 @@ import type { Services } from '../services.ts';
 import type { Account } from '../domain/accounts.ts';
 import { apply, candidateCancel, confirmInterview, declineAiInterview, getJob, moveOptions, rescheduleInterview } from '../domain/hiring.ts';
 import { dismissJob } from '../domain/matching.ts';
+import { answerOffer, NO_DATE } from '../domain/offers.ts';
 import { notFound } from '../lib/http.ts';
 import { parseJson } from '../db/db.ts';
 import { fmtIst } from '../lib/time.ts';
@@ -111,4 +112,12 @@ export function myDataSummary(svc: Services, a: Account, say: Say) {
   return say(
     `Resumix holds:\n${lines.join('\n')}\n\nTo download it all, sign in at ${svc.cfg.baseUrl}/app#/account and tap Download my data. Reply DELETE MY DATA to delete everything.`,
   );
+}
+
+/** Offer taps from resumix_offer_confirm: offer:accept:<id>, offer:decline:<id>. */
+export async function offerAction(svc: Services, a: Account, verb: string, offerId: string, say: Say) {
+  if (verb !== 'accept' && verb !== 'decline') throw notFound('Offer not found');
+  const o = await answerOffer(svc, a, offerId, verb === 'accept');
+  if (verb === 'accept') return say(`Congratulations! You accepted ${o.title} at ${o.org_name}, starting ${o.start_date ?? NO_DATE}. ${o.org_name} will call you about joining. Reply MENU any time.`);
+  say('Thanks for letting us know. We have told the employer. Reply MENU to see more jobs.', [{ id: 'menu:jobs', title: 'See jobs' }]);
 }

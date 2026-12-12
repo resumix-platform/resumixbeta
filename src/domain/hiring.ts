@@ -10,6 +10,7 @@ import { randomId } from '../lib/crypto.ts';
 import { parseJson } from '../db/db.ts';
 import { DAY, HOUR, MIN, fmtIst } from '../lib/time.ts';
 import { CREDIT_PRICES, NO_SHOW_RELEASE_HOURS, type Action } from './pricing.ts';
+import { createDraftOffer } from './offers.ts';
 
 export type JobRow = {
   id: string; org_id: string; title: string; description: string; city: string; area: string | null; work_mode: string;
@@ -453,13 +454,14 @@ export async function rescheduleInterview(svc: Services, a: Account, ivId: strin
 /** Employer records how the interview went. Hired or not selected captures the slot credits. */
 export function recordOutcome(svc: Services, a: Account, interviewId: string, outcome: 'hired' | 'not_selected' | 'no_show') {
   const org = orgFor(svc, a);
-  const iv = svc.db.get<{ id: string; application_id: string; job_id: string; reservation_id: string | null; status: string; starts_at: number }>(
+  const iv = svc.db.get<{ id: string; application_id: string; job_id: string; candidate_account_id: string; reservation_id: string | null; status: string; starts_at: number }>(
     'SELECT i.* FROM interviews i JOIN jobs j ON j.id = i.job_id WHERE i.id = ? AND j.org_id = ?', interviewId, org.id,
   );
   if (!iv) throw notFound('Interview not found');
   if (iv.status !== 'booked') throw conflict('already_recorded', 'The result is already recorded');
   if (iv.starts_at > svc.clock.now()) throw conflict('not_yet', 'You can record the result after the interview starts');
   const now = svc.clock.now();
+  let offerId: string | null = null;
   svc.db.tx(() => {
     if (outcome === 'no_show') {
       svc.db.run(`UPDATE interviews SET status = 'no_show' WHERE id = ?`, iv.id);
@@ -468,11 +470,13 @@ export function recordOutcome(svc: Services, a: Account, interviewId: string, ou
       svc.db.run(`UPDATE interviews SET status = 'completed', outcome = ? WHERE id = ?`, outcome, iv.id);
       svc.db.run(`UPDATE applications SET status = ?, updated_at = ? WHERE id = ?`, outcome, now, iv.application_id);
       if (iv.reservation_id) svc.wallet.capture(iv.reservation_id);
-      svc.enqueue('notifier', `result:${iv.application_id}`, { application_id: iv.application_id, outcome });
+      // Hired becomes a job offer the candidate accepts or declines; it replaces the "selected" message.
+      if (outcome === 'hired') offerId = createDraftOffer(svc, { id: iv.application_id, job_id: iv.job_id, candidate_account_id: iv.candidate_account_id }, org.id);
+      else svc.enqueue('notifier', `result:${iv.application_id}`, { application_id: iv.application_id, outcome });
     }
   });
   svc.track('interview_outcome', a.id, { interview_id: iv.id, outcome });
-  return { ok: true };
+  return { ok: true, offer_id: offerId };
 }
 
 // ---- AI text interviews -----------------------------------------------------------------------

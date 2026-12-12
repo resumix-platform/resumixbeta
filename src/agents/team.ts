@@ -5,8 +5,11 @@ import type { AgentDef, Task } from './runtime.ts';
 import { requestApproval } from './runtime.ts';
 import { parseJson } from '../db/db.ts';
 import { DAY, fmtIst, istDayKey, IST_OFFSET_MIN, MIN } from '../lib/time.ts';
-import { isValidGstin } from '../domain/profiles.ts';
-import { notFound, conflict } from '../lib/http.ts';
+import { firstNameInitial, isValidGstin } from '../domain/profiles.ts';
+import { sendOffer } from '../domain/offers.ts';
+import { LOW_CREDITS_AT } from '../domain/wallet.ts';
+import { rupees } from '../domain/pricing.ts';
+import { badRequest, notFound, conflict } from '../lib/http.ts';
 import { CATEGORY_COST_PAISE } from '../integrations/whatsapp.ts';
 import { alertedToday, scoreJob } from '../domain/matching.ts';
 
@@ -137,8 +140,40 @@ async function notifier(svc: Services, task: Task) {
     svc.db.run(`UPDATE interviews SET result_sent_at = ? WHERE application_id = ?`, svc.clock.now(), app.id);
     return `result sent (${m.status})`;
   }
+  if (task.task_key.startsWith('offer:')) {
+    const r = await sendOffer(svc, task.payload.offer_id, null);
+    return r.sent ? 'offer sent' : 'offer already sent';
+  }
+  if (task.task_key.startsWith('receipt:')) {
+    const p = svc.payments.get(task.payload.payment_id);
+    const owner = p && ownerOf(svc, p.wallet_id);
+    if (!p || p.status !== 'captured' || !owner?.phone) return 'no receipt to send';
+    const bal = svc.wallet.balance(p.wallet_id).total;
+    const m = await svc.wa.send({
+      phone: owner.phone, accountId: owner.id, kind: 'template', template: 'resumix_payment_receipt',
+      params: [rupees(p.amount_paise), String(p.credits), String(bal)], buttonIds: ['pay:balance'],
+    });
+    return `receipt ${m.status}`;
+  }
+  if (task.task_key.startsWith('low_credits:')) {
+    const owner = ownerOf(svc, task.payload.wallet_id);
+    if (!owner?.phone) return 'no owner';
+    const bal = svc.wallet.balance(task.payload.wallet_id).total;
+    if (bal >= LOW_CREDITS_AT) return 'topped up already';
+    const m = await svc.wa.sendNotice({
+      phone: owner.phone, accountId: owner.id, kind: 'template', template: 'resumix_low_credits',
+      params: [String(bal)], buttonIds: ['pay:packs', 'pay:balance'],
+    });
+    return `low credits ${m.status}`;
+  }
   return 'unknown notification';
 }
+
+/** The account that owns a business wallet. */
+function ownerOf(svc: Services, orgId: string) {
+  return svc.db.get<{ id: string; phone: string | null }>(`SELECT a.id, a.phone FROM organisations o JOIN accounts a ON a.id = o.owner_account_id WHERE o.id = ? AND a.status = 'active'`, orgId);
+}
+
 
 /** Scheduler: interview reminders, result nudges, no-show credit release, AI interview expiry. */
 async function scheduler(svc: Services, task: Task) {
@@ -166,8 +201,9 @@ async function scheduler(svc: Services, task: Task) {
     return `nudge ${m.status}`;
   }
   const iv = svc.db.get<any>(
-    `SELECT i.*, j.title, j.interview_type, o.name AS org_name, o.area AS org_area, o.city AS org_city, a.phone, o.owner_account_id, oa.phone AS employer_phone FROM interviews i JOIN jobs j ON j.id = i.job_id
-     JOIN organisations o ON o.id = j.org_id JOIN accounts a ON a.id = i.candidate_account_id JOIN accounts oa ON oa.id = o.owner_account_id WHERE i.id = ?`,
+    `SELECT i.*, j.title, j.interview_type, o.name AS org_name, o.area AS org_area, o.city AS org_city, a.phone, o.owner_account_id, oa.phone AS employer_phone, c.fields AS card_fields
+     FROM interviews i JOIN jobs j ON j.id = i.job_id JOIN organisations o ON o.id = j.org_id JOIN accounts a ON a.id = i.candidate_account_id
+     JOIN accounts oa ON oa.id = o.owner_account_id JOIN applications ap ON ap.id = i.application_id JOIN cards c ON c.id = ap.card_id WHERE i.id = ?`,
     task.payload.interview_id,
   );
   if (!iv) return 'interview gone';
@@ -194,7 +230,15 @@ async function scheduler(svc: Services, task: Task) {
   if (kind === 'result_nudge') {
     if (iv.status !== 'booked') return 'result recorded';
     svc.alert('info', 'scheduler', `No result recorded for the ${iv.title} interview on ${fmtIst(iv.starts_at)}. Employers promise a result within 7 days.`);
-    return 'nudged';
+    if (!iv.employer_phone) return 'nudged';
+    // Free-form inside the employer's 24-hour window; held until they next write otherwise.
+    const name = firstNameInitial(parseJson<{ name?: string }>(iv.card_fields, {}).name);
+    const m = await svc.wa.send({
+      phone: iv.employer_phone, accountId: iv.owner_account_id, kind: 'reply',
+      body: `How did ${name}'s interview for ${iv.title} go? Tap the result and we will tell them kindly.`,
+      buttons: [{ id: `res:${iv.id}:hired`, title: 'Hired' }, { id: `res:${iv.id}:not_selected`, title: 'Not selected' }, { id: `res:${iv.id}:no_show`, title: 'Did not come' }],
+    });
+    return `nudged (${m.status})`;
   }
   if (kind === 'noshow_release') {
     if (iv.status !== 'no_show' || !iv.reservation_id) return 'nothing to release';
@@ -302,7 +346,7 @@ export const AGENTS: AgentDef[] = [
 
 // ---- Approval decisions (admin only) ----------------------------------------------------------
 
-export async function decideApproval(svc: Services, id: string, approve: boolean, adminId: string, note = '') {
+export async function decideApproval(svc: Services, id: string, approve: boolean, adminId: string, note = '', opts: { needsMore?: boolean } = {}) {
   const a = svc.db.get<{ id: string; kind: string; payload: string; status: string }>('SELECT * FROM approvals WHERE id = ?', id);
   if (!a) throw notFound('Approval not found');
   if (a.status !== 'pending') throw conflict('decided', 'Already decided');
@@ -311,7 +355,23 @@ export async function decideApproval(svc: Services, id: string, approve: boolean
   let outcome = approve ? 'approved' : 'rejected';
   switch (a.kind) {
     case 'org_verification': {
+      const org = svc.db.get<{ name: string }>('SELECT name FROM organisations WHERE id = ?', p.org_id);
+      const owner = ownerOf(svc, p.org_id);
+      // Needs more: the business stays pending with a note of what is missing; sending it again
+      // (the org form) puts it back in the queue.
+      if (!approve && opts.needsMore) {
+        if (!note) throw badRequest('note_required', 'Say what document is missing');
+        svc.db.run(`UPDATE organisations SET verify_note = ? WHERE id = ?`, note, p.org_id);
+        if (owner?.phone && org) {
+          await svc.wa.send({ phone: owner.phone, accountId: owner.id, kind: 'template', template: 'resumix_verification_needs_more', params: [org.name], buttonIds: ['verify:again', 'person:talk'] });
+        }
+        outcome = 'needs more';
+        break;
+      }
       svc.db.run(`UPDATE organisations SET verification = ?, verify_note = ?, verified_at = ? WHERE id = ?`, approve ? 'verified' : 'rejected', note || null, approve ? now : null, p.org_id);
+      if (approve && owner?.phone && org) {
+        await svc.wa.send({ phone: owner.phone, accountId: owner.id, kind: 'template', template: 'resumix_employer_verified', params: [org.name], buttonIds: ['emp:newjob'] });
+      }
       const jobs = svc.db.all<{ id: string }>(`SELECT id FROM jobs WHERE org_id = ? AND status = 'review'`, p.org_id);
       for (const j of jobs) {
         if (approve) svc.enqueue('job_checker', `check:${j.id}:${now}`, { job_id: j.id });
@@ -358,7 +418,7 @@ export async function decideApproval(svc: Services, id: string, approve: boolean
       if (approve) svc.wallet.release(p.reservation_id, adminId, { allowCaptured: true, reason: note || 'refund approved by founder' });
       break;
   }
-  svc.db.run(`UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ?`, approve ? 'approved' : 'rejected', adminId, now, note || null, id);
+  svc.db.run(`UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ?`, approve ? 'approved' : 'rejected', adminId, now, (opts.needsMore && !approve ? `needs more: ${note}` : note) || null, id);
   svc.db.run(`UPDATE agents SET status = 'idle' WHERE status = 'needs_human' AND name NOT IN (SELECT agent FROM agent_tasks WHERE status = 'needs_human')`);
   return { ok: true, outcome };
 }

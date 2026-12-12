@@ -112,8 +112,8 @@ export function adminRoutes(r: Router<Services>) {
   });
   r.post('/api/admin/approvals/:id', async (ctx) => {
     const a = await admin(ctx);
-    const b = requireFields(await body(ctx), { approve: 'boolean', note: 'string?' });
-    return json(await decideApproval(ctx.env, ctx.params.id, b.approve, a.id, b.note));
+    const b = requireFields(await body(ctx), { approve: 'boolean', note: 'string?', needs_more: 'boolean?' });
+    return json(await decideApproval(ctx.env, ctx.params.id, b.approve, a.id, b.note, { needsMore: b.needs_more }));
   });
 
   // ---- People and businesses ----

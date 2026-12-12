@@ -78,6 +78,9 @@ export const REFUND_APPROVAL_THRESHOLD_CREDITS = 500;
 /** Reserved interview credits are released this long after a no-show. */
 export const NO_SHOW_RELEASE_HOURS = 48;
 
+/** ₹588.82 style, from paise. */
+export const rupees = (paise: number) => `₹${(paise / 100).toLocaleString('en-IN', { minimumFractionDigits: paise % 100 ? 2 : 0, maximumFractionDigits: 2 })}`;
+
 export function packById(id: string) {
   return PACKS.find((p) => p.id === id);
 }

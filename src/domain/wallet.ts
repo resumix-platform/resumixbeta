@@ -46,9 +46,14 @@ export type Quote = {
   enough: boolean;
 };
 
+/** Below this many spendable credits after a charge, the employer gets a low-credits notice. */
+export const LOW_CREDITS_AT = 20;
+
 export class Wallet {
   private db: Db;
   private clock: Clock;
+  /** Called inside the reserve transaction when a charge leaves the balance under LOW_CREDITS_AT. */
+  onLow: (walletId: string, balance: number) => void = () => {};
   constructor(db: Db, clock: Clock) {
     this.db = db;
     this.clock = clock;
@@ -182,6 +187,7 @@ export class Wallet {
           need -= take;
         }
         if (need !== 0) throw new Error('allocation shortfall'); // guarded by quote, rolls back
+        if (q.balance_after < LOW_CREDITS_AT) this.onLow(walletId, q.balance_after);
       }
       const month = q.free_units > 0 ? istMonthKey(now) : null;
       if (q.free_units > 0) {

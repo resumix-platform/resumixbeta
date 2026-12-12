@@ -52,7 +52,7 @@ export async function readJson<T = any>(req: Request): Promise<T> {
 /** Simple field validation. Throws 400 listing every missing or wrong field. */
 export function requireFields<T extends Record<string, any>>(
   body: T,
-  spec: Record<string, 'string' | 'number' | 'boolean' | 'array' | 'string?' | 'number?' | 'array?'>,
+  spec: Record<string, 'string' | 'number' | 'boolean' | 'array' | 'string?' | 'number?' | 'boolean?' | 'array?'>,
 ): T {
   const problems: string[] = [];
   for (const [key, kind] of Object.entries(spec)) {

@@ -6,6 +6,7 @@ import { HttpError, errorResponse, json } from './lib/http.ts';
 import { apiRoutes } from './routes/api.ts';
 import { adminRoutes } from './routes/admin.ts';
 import { webhookRoutes } from './routes/webhooks.ts';
+import { payRoutes } from './routes/pay.ts';
 
 export type StaticServer = (pathname: string) => Promise<Response | null>;
 
@@ -32,6 +33,7 @@ export function createApp(svc: Services, serveStatic?: StaticServer) {
   apiRoutes(router);
   adminRoutes(router);
   webhookRoutes(router);
+  payRoutes(router);
 
   async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);

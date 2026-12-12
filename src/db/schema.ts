@@ -401,6 +401,29 @@ CREATE INDEX job_matches_account ON job_matches(account_id, alerted_at);
 ALTER TABLE interviews ADD COLUMN confirmed_at INTEGER;
 ALTER TABLE interviews ADD COLUMN reschedule_count INTEGER NOT NULL DEFAULT 0;
 `,
+  // 7: WhatsApp bot sprint 3. Job offers the candidate accepts or declines, and the employer's
+  // private 1 to 5 rating after an interview.
+  `
+CREATE TABLE offers (
+  id TEXT PRIMARY KEY,
+  application_id TEXT NOT NULL UNIQUE REFERENCES applications(id),
+  org_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  candidate_account_id TEXT NOT NULL,
+  start_date TEXT,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','sent','accepted','declined')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX offers_candidate ON offers(candidate_account_id);
+CREATE TABLE ratings (
+  interview_id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  candidate_account_id TEXT NOT NULL,
+  stars INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+  created_at INTEGER NOT NULL
+);
+`,
 ];
 
 export function migrate(db: Db) {

@@ -11,11 +11,14 @@ import { notFound } from '../lib/http.ts';
 import { parseJson } from '../db/db.ts';
 import { DAY, IST_OFFSET_MIN, MIN, fmtIst } from '../lib/time.ts';
 
+/** Book all books at most this many top candidates in one go. */
+export const BOOK_ALL_MAX = 5;
+
 export type Say = (body: string, buttons?: (string | Button)[], list?: List) => void;
 
 type OwnedApp = { id: string; job_id: string; card_id: string; status: string; title: string; screen_score: number | null; screen_reasons: string | null; candidate_account_id: string; candidate_phone: string };
 
-function employerOrg(svc: Services, emp: Account | null): OrgRow {
+export function employerOrg(svc: Services, emp: Account | null): OrgRow {
   const org = emp?.type === 'employer' ? svc.db.get<OrgRow>('SELECT * FROM organisations WHERE owner_account_id = ?', emp.id) : undefined;
   if (!org) throw notFound('Application not found');
   return org;
@@ -31,7 +34,7 @@ function ownedApp(svc: Services, emp: Account | null, appId: string): { org: Org
   return { org, app };
 }
 
-const shortName = (n: string | null) => (n ?? 'Candidate').slice(0, 24);
+export const shortName = (n: string | null) => (n ?? 'Candidate').slice(0, 24);
 
 /** Jobs list for an employer who taps Hire staff and already has jobs. */
 export function jobsMenu(svc: Services, emp: Account, say: Say): boolean {
@@ -55,9 +58,15 @@ export function cardsList(svc: Services, emp: Account | null, jobId: string, say
   employerOrg(svc, emp);
   const all = applicants(svc, emp!, jobId);
   const skipped = new Set(svc.db.all<{ id: string }>('SELECT id FROM applications WHERE job_id = ? AND employer_skipped_at IS NOT NULL', jobId).map((r) => r.id));
-  const open = all.applicants.filter((a) => ['applied', 'shortlisted', 'invited'].includes(a.status) && !skipped.has(a.id)).slice(0, 10);
+  const openAll = all.applicants.filter((a) => ['applied', 'shortlisted', 'invited'].includes(a.status) && !skipped.has(a.id));
+  const open = openAll.slice(0, 8);
   const head = intro ? `${intro}\n\n` : '';
-  if (!open.length) return say(`${head}No candidates to review for ${all.job.title} right now. We will message you when someone applies.`);
+  if (!open.length) return say(`${head}No candidates to review for ${all.job.title} right now. We will message you when someone applies.`, [{ id: `emp:job:${jobId}`, title: 'Manage this job' }]);
+  // Two extra rows: book the top few in one go, and pause or close the job.
+  const extra = [
+    ...(openAll.length >= 2 ? [{ id: `emp:bookall:${jobId}`, title: `Book top ${Math.min(BOOK_ALL_MAX, openAll.length)} interviews`, description: 'One quote, then book them all' }] : []),
+    { id: `emp:job:${jobId}`, title: 'Manage this job', description: 'Pause or close it' },
+  ];
   say(
     `${head}${open.length} candidate${open.length > 1 ? 's' : ''} for ${all.job.title}. Tap one to see the card.`,
     undefined,
@@ -67,7 +76,7 @@ export function cardsList(svc: Services, emp: Account | null, jobId: string, say
         id: `card:open:${a.id}`,
         title: shortName(a.card.name),
         description: [a.ai_score != null ? `Match ${a.ai_score}%` : null, a.card.skills.slice(0, 3).join(', ')].filter(Boolean).join(' · '),
-      })),
+      })).concat(extra),
     },
   );
 }
@@ -106,7 +115,7 @@ export function unlockQuote(svc: Services, emp: Account | null, appId: string, s
   const q = quoteAction(svc, emp!, 'card_unlock');
   const back = { id: `card:open:${app.id}`, title: 'Not now' };
   if (q.free_units > 0) return say(`Unlocking ${c.name}'s phone number is free, from your free unlocks this month.`, [{ id: `card:unlock_ok:${app.id}`, title: 'Yes, unlock' }, back]);
-  if (!q.enough) return say(`Unlocking costs ${q.credits} credits and your balance is ${q.balance_before}. Buying credits on WhatsApp comes soon; for now top up at ${svc.cfg.baseUrl}/app.`, [back]);
+  if (!q.enough) return say(`Unlocking costs ${q.credits} credits and your balance is ${q.balance_before}. Tap Top up to buy credits.`, [{ id: 'pay:packs', title: 'Top up' }, back]);
   say(`Unlocking ${c.name}'s phone number costs ${q.credits} credits. Balance after: ${q.balance_after} credits.`, [{ id: `card:unlock_ok:${app.id}`, title: 'Yes, unlock' }, back]);
 }
 
@@ -125,13 +134,13 @@ export async function unlockConfirm(svc: Services, emp: Account | null, appId: s
 }
 
 /** IST start of a window: today at `hour` if it is at least 30 minutes away, else tomorrow. */
-function windowStart(now: number, hour: number, tomorrow = false): number {
+export function windowStart(now: number, hour: number, tomorrow = false): number {
   const ist = new Date(now + IST_OFFSET_MIN * MIN);
   const today = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), hour) - IST_OFFSET_MIN * MIN;
   return tomorrow || today < now + 30 * MIN ? today + DAY : today;
 }
 
-const WINDOWS: Record<string, { hour: number; tomorrow?: boolean; title: string }> = {
+export const WINDOWS: Record<string, { hour: number; tomorrow?: boolean; title: string }> = {
   '14': { hour: 14, title: '2 to 4 PM' },
   '16': { hour: 16, title: '4 to 6 PM' },
   t11: { hour: 11, tomorrow: true, title: 'Tomorrow 11 to 1' },
@@ -171,10 +180,10 @@ export async function bookSlot(svc: Services, emp: Account | null, appId: string
   say(`Booked: ${c.name} for ${app.title}, ${fmtIst(iv.starts_at)}. We sent them the details and will remind them.`, [{ id: `emp:cards:${app.job_id}`, title: 'Next candidate' }]);
 }
 
-function dayWord(ms: number, now: number) {
+export function dayWord(ms: number, now: number) {
   return Math.floor((ms + IST_OFFSET_MIN * MIN) / DAY) === Math.floor((now + IST_OFFSET_MIN * MIN) / DAY) ? 'Today' : 'Tomorrow';
 }
-function timeTitle(ms: number, now: number) {
+export function timeTitle(ms: number, now: number) {
   const t = fmtIst(ms).match(/\d{1,2}:\d{2} [AP]M/)?.[0] ?? fmtIst(ms);
   return (dayWord(ms, now) === 'Today' ? t : `${fmtIst(ms).split(',')[0]} ${t}`).slice(0, 20);
 }

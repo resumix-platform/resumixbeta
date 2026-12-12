@@ -12,7 +12,8 @@ import { HttpError } from '../lib/http.ts';
 import { randomId } from '../lib/crypto.ts';
 import { DAY } from '../lib/time.ts';
 import type { Button, List } from '../integrations/whatsapp.ts';
-import { interviewAction, jobAction, savedJobs, aiAction, myDataSummary } from './seeker-actions.ts';
+import { interviewAction, jobAction, savedJobs, aiAction, myDataSummary, offerAction } from './seeker-actions.ts';
+import { payPacks, payPack, payBalance, jobManage, jobSetStatus, bookAll, bookAllWindow, bookAllConfirm, resultTap, offerDate, rateTap } from './employer-close.ts';
 import { jobsMenu, cardsList, openCard, skipCard, unlockQuote, unlockConfirm, bookStart, slotWindow, bookSlot, type Say } from './employer-cards.ts';
 
 type Session = { state: string; data: Record<string, any> };
@@ -106,7 +107,7 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
 
   let missed = false;
   const miss = (hint?: string) => { missed = true; if (hint) say(hint); else say(FALLBACK, undefined, MENU); };
-  const action = m.actionId && /^(role|emp|card|slotwin|iv|job|alerts|menu|ai):/.test(m.actionId) ? m.actionId : PREFILLED.find(([re]) => re.test(cmd))?.[1];
+  const action = m.actionId && /^(role|emp|card|slotwin|iv|job|alerts|menu|ai|pay|verify|person|res|rate|offer|bookallwin):/.test(m.actionId) ? m.actionId : PREFILLED.find(([re]) => re.test(cmd))?.[1];
 
   // Someone whose first message is already a menu choice gets that choice, not the greeting.
   if (s.state === 'new' && /^(find a job|hire staff)$/.test(cmd)) s.state = 'menu';
@@ -117,8 +118,9 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
     } else if (/^(person|agent|human|talk to us|talk to a person)$/.test(cmd)) {
       startHandoff(svc, phone, acct?.id ?? null, 'asked for a person');
       say(HANDOFF);
-    } else if (/^(pay|fee|fees|money|payment)$/.test(cmd)) {
-      if (acct?.type === 'employer') say(`Credits are ₹1 each plus GST. Your free allowance and balance are at ${svc.cfg.baseUrl}/app. Buying credits on WhatsApp comes soon.`);
+    } else if (/^(pay|fee|fees|money|payment|top up|topup|buy credits|credits|balance)$/.test(cmd)) {
+      if (acct?.type === 'employer' && /^(credits|balance)$/.test(cmd)) payBalance(svc, acct, say);
+      else if (acct?.type === 'employer') payPacks(svc, acct, say);
       else say(NO_FEES);
     } else if (cmd === 'report') {
       startHandoff(svc, phone, acct?.id ?? null, 'REPORT: possible scam or abuse');
@@ -199,6 +201,10 @@ async function onAction(svc: Services, m: InboundMsg, id: string, acct: Account 
   }
   if (kind === 'emp') {
     if (verb === 'cards') return cardsList(svc, acct, a1, say);
+    if (verb === 'job') return jobManage(svc, acct, a1, say);
+    if (verb === 'pause' || verb === 'resume' || verb === 'close' || verb === 'close_ok') return jobSetStatus(svc, acct, a1, verb, say);
+    if (verb === 'bookall') return bookAll(svc, acct, a1, say);
+    if (verb === 'bookall_ok') return bookAllConfirm(svc, acct, a1, say);
     if (verb === 'newjob') {
       s.state = 'emp_job_title';
       return say('What job do you want to fill? For example: Accountant, Delivery boy, Sales executive.');
@@ -213,6 +219,31 @@ async function onAction(svc: Services, m: InboundMsg, id: string, acct: Account 
     if (verb === 'slot') return bookSlot(svc, acct, a1, a2, say);
   }
   if (kind === 'slotwin') return slotWindow(svc, acct, verb, a1, say);
+  if (kind === 'bookallwin') return bookAllWindow(svc, acct, verb, a1, say);
+  if (kind === 'res') return resultTap(svc, acct, verb, a1, say);
+  if (kind === 'rate') return rateTap(svc, acct, verb, a1, say);
+  if (kind === 'offer' && verb === 'date') return offerDate(svc, acct, a1, a2, say);
+  if (kind === 'offer') {
+    if (!acct || acct.type !== 'candidate') return say(FALLBACK, undefined, MENU);
+    return offerAction(svc, acct, verb, a1, say);
+  }
+  if (kind === 'pay') {
+    if (acct?.type !== 'employer') return say(NO_FEES);
+    if (verb === 'pack') return payPack(svc, acct, a1, say);
+    if (verb === 'balance') return payBalance(svc, acct, say);
+    return payPacks(svc, acct, say);
+  }
+  if (kind === 'person') {
+    startHandoff(svc, phone, acct?.id ?? null, 'asked for a person');
+    return say(HANDOFF);
+  }
+  if (kind === 'verify' && verb === 'again') {
+    const org = acct?.type === 'employer' ? svc.db.get<{ verify_note: string | null; verification: string }>('SELECT verify_note, verification FROM organisations WHERE owner_account_id = ?', acct.id) : undefined;
+    if (!org) return say(FALLBACK, undefined, MENU);
+    if (org.verification === 'verified') return say('Your business is already verified.', [{ id: 'emp:newjob', title: 'Post a job' }]);
+    startHandoff(svc, phone, acct!.id, 'verification document');
+    return say(`We still need: ${org.verify_note ?? 'a GST certificate, Udyam certificate or shop licence'}. Send it here as a photo or PDF and our team will check it, between 9 AM and 9 PM.`);
+  }
   if (kind === 'alerts' && verb === 'stop') {
     if (acct) setConsent(svc, acct.id, 'marketing', false);
     return say('Done. You will not get job alerts. Reply START to see the menu.');
