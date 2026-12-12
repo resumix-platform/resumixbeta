@@ -4,7 +4,7 @@
 // reserves with an idempotency key, and captures only when the thing actually happened.
 import type { Services } from '../services.ts';
 import type { Account } from './accounts.ts';
-import { cardFor, employerCardView, orgFor, type CardRow } from './profiles.ts';
+import { cardFor, employerCardView, firstNameInitial, orgFor, type CardRow } from './profiles.ts';
 import { badRequest, conflict, forbidden, notFound } from '../lib/http.ts';
 import { randomId } from '../lib/crypto.ts';
 import { parseJson } from '../db/db.ts';
@@ -297,26 +297,35 @@ export async function bookForCandidate(svc: Services, emp: Account, appId: strin
 const statusWord = (s: string) => s.replace('_', ' ');
 
 async function bookCore(svc: Services, app: BookableApp, slotId: string, actor: string) {
-  const slot = svc.db.get<{ id: string; job_id: string; starts_at: number; capacity: number; booked: number }>('SELECT * FROM slots WHERE id = ?', slotId);
+  const slot = svc.db.get<SlotRow>('SELECT * FROM slots WHERE id = ?', slotId);
   if (!slot || slot.job_id !== app.job_id) throw notFound('Slot not found');
   if (slot.starts_at < svc.clock.now() + 30 * MIN) throw conflict('slot_too_soon', 'Pick a slot at least 30 minutes away');
-  const ivId = randomId('int_');
+  // One interview row per application (UNIQUE). Booking again after a cancel reuses that row.
+  const old = svc.db.get<{ id: string; status: string }>('SELECT id, status FROM interviews WHERE application_id = ?', app.id);
+  if (old && old.status !== 'cancelled') throw conflict('already_booked', 'This candidate already has an interview');
+  const ivId = old?.id ?? randomId('int_');
+  // Each booking needs its own credit hold; a released hold is never reused.
+  const holds = svc.db.get<{ n: number }>('SELECT COUNT(*) AS n FROM reservations WHERE idem_key = ? OR idem_key LIKE ?', `slot:${app.id}`, `slot:${app.id}:%`)!.n;
+  const idemKey = holds ? `slot:${app.id}:${holds}` : `slot:${app.id}`;
+  const now = svc.clock.now();
   svc.db.tx(() => {
     const took = svc.db.run('UPDATE slots SET booked = booked + 1 WHERE id = ? AND booked < capacity', slotId);
     if (took.changes !== 1) throw conflict('slot_full', 'That slot was just taken. Pick another.');
-    const res = svc.wallet.reserve(app.org_id, 'interview_slot', { idemKey: `slot:${app.id}`, actor, ref: ivId });
-    svc.db.run(
-      `INSERT INTO interviews (id, application_id, job_id, candidate_account_id, slot_id, starts_at, reservation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ivId, app.id, app.job_id, app.candidate_account_id, slotId, slot.starts_at, res.id, svc.clock.now(),
-    );
-    svc.db.run(`UPDATE applications SET status = 'booked', updated_at = ? WHERE id = ?`, svc.clock.now(), app.id);
+    const res = svc.wallet.reserve(app.org_id, 'interview_slot', { idemKey, actor, ref: ivId });
+    if (old) {
+      svc.db.run(
+        `UPDATE interviews SET slot_id = ?, starts_at = ?, status = 'booked', reservation_id = ?, confirmed_at = NULL, reschedule_count = 0, reminder_sent_at = NULL, result_sent_at = NULL WHERE id = ?`,
+        slotId, slot.starts_at, res.id, ivId,
+      );
+    } else {
+      svc.db.run(
+        `INSERT INTO interviews (id, application_id, job_id, candidate_account_id, slot_id, starts_at, reservation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        ivId, app.id, app.job_id, app.candidate_account_id, slotId, slot.starts_at, res.id, now,
+      );
+    }
+    svc.db.run(`UPDATE applications SET status = 'booked', updated_at = ? WHERE id = ?`, now, app.id);
   });
-  // Three reminders: a day before, two hours before, thirty minutes before.
-  for (const [n, before] of [[1, DAY], [2, 2 * HOUR], [3, 30 * MIN]] as const) {
-    const at = slot.starts_at - before;
-    if (at > svc.clock.now()) svc.enqueue('scheduler', `remind:${ivId}:${n}`, { interview_id: ivId, kind: 'reminder' }, at);
-  }
-  svc.enqueue('scheduler', `result_nudge:${ivId}`, { interview_id: ivId, kind: 'result_nudge' }, slot.starts_at + 2 * DAY);
+  scheduleInterviewTasks(svc, ivId, slot.starts_at);
   await svc.wa.send({
     phone: app.candidate_phone, accountId: app.candidate_account_id, kind: 'template', template: 'resumix_interview_booked',
     params: [app.org_name, app.title, fmtIst(slot.starts_at)], buttonIds: [`iv:change:${ivId}`],
@@ -325,15 +334,120 @@ async function bookCore(svc: Services, app: BookableApp, slotId: string, actor: 
   return svc.db.get<{ id: string; starts_at: number }>('SELECT * FROM interviews WHERE id = ?', ivId)!;
 }
 
+type SlotRow = { id: string; job_id: string; starts_at: number; capacity: number; booked: number };
+
+/** Reminders a day, two hours and thirty minutes before; details two hours before; a result nudge
+ * two days after. After a reschedule or rebooking the keys get a round number so they are new tasks. */
+function scheduleInterviewTasks(svc: Services, ivId: string, startsAt: number) {
+  const n = svc.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM agent_tasks WHERE task_key LIKE ? OR task_key LIKE ? OR task_key LIKE ?`, `remind:${ivId}:%`, `details:${ivId}%`, `result_nudge:${ivId}%`)!.n;
+  const r = n ? `:r${n}` : '';
+  const now = svc.clock.now();
+  for (const [k, before] of [[1, DAY], [2, 2 * HOUR], [3, 30 * MIN]] as const) {
+    const at = startsAt - before;
+    if (at > now) svc.enqueue('scheduler', `remind:${ivId}${r}:${k}`, { interview_id: ivId, kind: 'reminder' }, at);
+  }
+  svc.enqueue('scheduler', `details:${ivId}${r}`, { interview_id: ivId, kind: 'details' }, Math.max(now, startsAt - 2 * HOUR));
+  svc.enqueue('scheduler', `result_nudge:${ivId}${r}`, { interview_id: ivId, kind: 'result_nudge' }, startsAt + 2 * DAY);
+}
+
+function cancelInterviewTasks(svc: Services, ivId: string) {
+  svc.db.run(
+    `UPDATE agent_tasks SET status = 'cancelled' WHERE status = 'pending' AND (task_key LIKE ? OR task_key LIKE ? OR task_key LIKE ?)`,
+    `remind:${ivId}:%`, `details:${ivId}%`, `result_nudge:${ivId}%`,
+  );
+}
+
 export function cancelInterview(svc: Services, interviewId: string, actor: string, reason: string) {
   const iv = svc.db.get<{ id: string; slot_id: string; reservation_id: string | null; status: string; application_id: string }>('SELECT * FROM interviews WHERE id = ?', interviewId);
-  if (!iv || iv.status !== 'booked') return;
+  if (!iv || iv.status !== 'booked') return false;
   svc.db.tx(() => {
     svc.db.run(`UPDATE interviews SET status = 'cancelled' WHERE id = ?`, iv.id);
     svc.db.run('UPDATE slots SET booked = MAX(0, booked - 1) WHERE id = ?', iv.slot_id);
     if (iv.reservation_id) svc.wallet.release(iv.reservation_id, actor, { reason });
-    svc.db.run(`UPDATE agent_tasks SET status = 'cancelled' WHERE task_key LIKE ? AND status = 'pending'`, `remind:${iv.id}:%`);
+    cancelInterviewTasks(svc, iv.id);
   });
+  return true;
+}
+
+// ---- Interview actions from the candidate on WhatsApp -----------------------------------------
+
+type CandIv = { id: string; application_id: string; job_id: string; slot_id: string; starts_at: number; status: string; reschedule_count: number;
+  title: string; org_name: string; owner_account_id: string; employer_phone: string | null; card_fields: string };
+const CAND_IV_SQL = `SELECT i.*, j.title, o.name AS org_name, o.owner_account_id, oa.phone AS employer_phone, c.fields AS card_fields
+  FROM interviews i JOIN jobs j ON j.id = i.job_id JOIN organisations o ON o.id = j.org_id JOIN accounts oa ON oa.id = o.owner_account_id
+  JOIN applications ap ON ap.id = i.application_id JOIN cards c ON c.id = ap.card_id WHERE i.id = ? AND i.candidate_account_id = ?`;
+
+function candIv(svc: Services, a: Account, ivId: string) {
+  const iv = svc.db.get<CandIv>(CAND_IV_SQL, ivId, a.id);
+  if (!iv) throw notFound('Interview not found');
+  return iv;
+}
+const candName = (iv: CandIv) => firstNameInitial(parseJson<{ name?: string }>(iv.card_fields, {}).name) ?? 'Your candidate';
+
+/** "I'm ready": the candidate confirms; the employer hears it. */
+export async function confirmInterview(svc: Services, a: Account, ivId: string) {
+  const iv = candIv(svc, a, ivId);
+  if (iv.status !== 'booked') throw conflict('not_booked', 'This interview is no longer booked. Reply STATUS to see your applications.');
+  svc.db.run('UPDATE interviews SET confirmed_at = COALESCE(confirmed_at, ?) WHERE id = ?', svc.clock.now(), iv.id);
+  if (iv.employer_phone) await svc.wa.send({
+    phone: iv.employer_phone, accountId: iv.owner_account_id, kind: 'template', template: 'resumix_candidate_confirmed',
+    params: [candName(iv), iv.title, fmtIst(iv.starts_at)], buttonIds: [`card:open:${iv.application_id}`, `card:book:${iv.application_id}`],
+  });
+  return iv;
+}
+
+/** "I can't make it" or "Cancel interview": frees the slot, returns the credits and tells the employer. */
+export async function candidateCancel(svc: Services, a: Account, ivId: string) {
+  const iv = candIv(svc, a, ivId);
+  if (!cancelInterview(svc, iv.id, a.id, 'candidate cannot make it')) throw conflict('not_booked', 'This interview is no longer booked.');
+  svc.db.run(`UPDATE applications SET status = 'shortlisted', updated_at = ? WHERE id = ? AND status = 'booked'`, svc.clock.now(), iv.application_id);
+  if (iv.employer_phone) await svc.wa.send({
+    phone: iv.employer_phone, accountId: iv.owner_account_id, kind: 'template', template: 'resumix_candidate_cant_make_it',
+    params: [candName(iv), iv.title, fmtIst(iv.starts_at)], buttonIds: [`card:book:${iv.application_id}`, `card:skip:${iv.application_id}`, `emp:cards:${iv.job_id}`],
+  });
+  return iv;
+}
+
+/** Other open slots of the same job, for "Change time". */
+export function moveOptions(svc: Services, a: Account, ivId: string) {
+  const iv = candIv(svc, a, ivId);
+  if (iv.status !== 'booked') throw conflict('not_booked', 'This interview is no longer booked.');
+  const slots = svc.db.all<SlotRow>(
+    'SELECT * FROM slots WHERE job_id = ? AND id != ? AND booked < capacity AND starts_at > ? ORDER BY starts_at LIMIT 9',
+    iv.job_id, iv.slot_id, svc.clock.now() + 30 * MIN,
+  );
+  return { iv, slots };
+}
+
+export const MAX_RESCHEDULES = 2;
+
+/** Move a booked interview to another slot of the same job, at most twice. Same row, same credit hold. */
+export async function rescheduleInterview(svc: Services, a: Account, ivId: string, slotId: string) {
+  const iv = candIv(svc, a, ivId);
+  if (iv.status !== 'booked') throw conflict('not_booked', 'This interview is no longer booked.');
+  if (iv.reschedule_count >= MAX_RESCHEDULES) throw conflict('too_many_changes', 'You can change the time twice. Send PERSON and our team will help.');
+  const slot = svc.db.get<SlotRow>('SELECT * FROM slots WHERE id = ?', slotId);
+  if (!slot || slot.job_id !== iv.job_id || slot.id === iv.slot_id) throw notFound('Slot not found');
+  if (slot.starts_at < svc.clock.now() + 30 * MIN) throw conflict('slot_too_soon', 'Pick a slot at least 30 minutes away');
+  svc.db.tx(() => {
+    const took = svc.db.run('UPDATE slots SET booked = booked + 1 WHERE id = ? AND booked < capacity', slot.id);
+    if (took.changes !== 1) throw conflict('slot_full', 'That slot was just taken. Pick another.');
+    svc.db.run('UPDATE slots SET booked = MAX(0, booked - 1) WHERE id = ?', iv.slot_id);
+    svc.db.run('UPDATE interviews SET slot_id = ?, starts_at = ?, reschedule_count = reschedule_count + 1, confirmed_at = NULL, reminder_sent_at = NULL WHERE id = ?', slot.id, slot.starts_at, iv.id);
+    cancelInterviewTasks(svc, iv.id);
+  });
+  scheduleInterviewTasks(svc, iv.id, slot.starts_at);
+  await svc.wa.send({
+    phone: a.phone, accountId: a.id, kind: 'template', template: 'resumix_interview_booked',
+    params: [iv.org_name, iv.title, fmtIst(slot.starts_at)], buttonIds: [`iv:change:${iv.id}`],
+  });
+  if (iv.employer_phone) await svc.wa.send({
+    phone: iv.employer_phone, accountId: iv.owner_account_id, kind: 'reply',
+    body: `${candName(iv)} moved the ${iv.title} interview from ${fmtIst(iv.starts_at)} to ${fmtIst(slot.starts_at)}.`,
+    buttons: [{ id: `card:open:${iv.application_id}`, title: 'See card' }],
+  });
+  svc.track('interview_rescheduled', a.id, { interview_id: iv.id });
+  return { ...iv, starts_at: slot.starts_at };
 }
 
 /** Employer records how the interview went. Hired or not selected captures the slot credits. */
@@ -388,6 +502,7 @@ export async function inviteAiInterview(svc: Services, a: Account, appId: string
     id, app.candidate_account_id, app.id, job.title, JSON.stringify(qs), res.id, svc.clock.now(),
   );
   svc.db.run(`UPDATE applications SET status = 'invited', updated_at = ? WHERE id = ? AND status IN ('applied','shortlisted')`, svc.clock.now(), app.id);
+  svc.enqueue('scheduler', `aii_nudge:${id}`, { ai_interview_id: id, kind: 'ai_interview_nudge' }, svc.clock.now() + DAY);
   svc.enqueue('scheduler', `aii_expire:${id}`, { ai_interview_id: id, kind: 'ai_interview_expire' }, svc.clock.now() + 3 * DAY);
   await svc.wa.send({ phone: app.candidate_phone, accountId: app.candidate_account_id, kind: 'reply', body: `You are invited to a short text interview for ${job.title}. Start it here within 3 days: ${svc.cfg.baseUrl}/app#/ai/${id}` });
   return { id, credits: res.credits, free: res.quota_units > 0 };
@@ -414,4 +529,17 @@ export async function submitAiInterview(svc: Services, a: Account, id: string, a
   svc.track('ai_interview_done', a.id, { practice: !!row.practice });
   // Candidates see their own score only on practice runs; real scores go to the employer.
   return row.practice ? { score: grade.score, summary: grade.summary } : { submitted: true };
+}
+
+/** The candidate says no to an employer's AI interview: it closes and the credits go back. */
+export function declineAiInterview(svc: Services, a: Account, id: string) {
+  const row = svc.db.get<any>('SELECT * FROM ai_interviews WHERE id = ? AND account_id = ? AND practice = 0', id, a.id);
+  if (!row) throw notFound('Interview not found');
+  if (row.status !== 'in_progress') throw conflict('closed', 'This interview is already finished');
+  svc.db.tx(() => {
+    svc.db.run(`UPDATE ai_interviews SET status = 'abandoned' WHERE id = ?`, id);
+    if (row.reservation_id) svc.wallet.release(row.reservation_id, a.id, { reason: 'candidate declined the AI interview' });
+    svc.db.run(`UPDATE agent_tasks SET status = 'cancelled' WHERE status = 'pending' AND task_key IN (?, ?)`, `aii_nudge:${id}`, `aii_expire:${id}`);
+  });
+  return { ok: true };
 }

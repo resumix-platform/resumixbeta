@@ -172,6 +172,7 @@ export function exportData(svc: Services, a: Account) {
     applications: q('SELECT * FROM applications WHERE candidate_account_id = ?', a.id),
     interviews: q('SELECT * FROM interviews WHERE candidate_account_id = ?', a.id),
     ai_interviews: q('SELECT * FROM ai_interviews WHERE account_id = ?', a.id),
+    saved_jobs: q('SELECT job_id, created_at FROM saved_jobs WHERE account_id = ?', a.id),
     organisations: q('SELECT * FROM organisations WHERE owner_account_id = ?', a.id),
     consents: q('SELECT purpose, given_at, withdrawn_at FROM consents WHERE account_id = ?', a.id),
     messages: q('SELECT direction, kind, template, body, status, created_at FROM messages WHERE account_id = ? ORDER BY created_at', a.id),
@@ -185,6 +186,8 @@ export function deleteAccount(svc: Services, a: Account) {
     svc.db.run(`UPDATE cards SET fields = '{}', skills = '[]', resume_text = NULL, visibility = 'hidden', city = NULL, area = NULL, expected_salary = NULL, updated_at = ? WHERE account_id = ?`, now, a.id);
     svc.db.run(`UPDATE applications SET status = 'withdrawn', updated_at = ? WHERE candidate_account_id = ? AND status NOT IN ('hired','not_selected')`, now, a.id);
     svc.db.run(`UPDATE ai_interviews SET answers = '[]', summary = NULL WHERE account_id = ?`, a.id);
+    svc.db.run(`DELETE FROM saved_jobs WHERE account_id = ?`, a.id);
+    svc.db.run(`DELETE FROM job_matches WHERE account_id = ?`, a.id);
     svc.db.run(`UPDATE messages SET body = NULL, payload = NULL WHERE account_id = ?`, a.id);
     svc.db.run(`UPDATE consents SET withdrawn_at = ? WHERE account_id = ? AND withdrawn_at IS NULL`, now, a.id);
     svc.db.run(`UPDATE sessions SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL`, now, a.id);

@@ -78,7 +78,7 @@ export function ownCardView(svc: Services, a: Account) {
   };
 }
 
-function firstNameInitial(name?: string) {
+export function firstNameInitial(name?: string) {
   if (!name) return 'Candidate';
   const parts = name.trim().split(/\s+/);
   return parts.length > 1 ? `${parts[0]} ${parts[parts.length - 1][0]}.` : parts[0];

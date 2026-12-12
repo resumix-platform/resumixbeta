@@ -12,6 +12,7 @@ import { HttpError } from '../lib/http.ts';
 import { randomId } from '../lib/crypto.ts';
 import { DAY } from '../lib/time.ts';
 import type { Button, List } from '../integrations/whatsapp.ts';
+import { interviewAction, jobAction, savedJobs, aiAction, myDataSummary } from './seeker-actions.ts';
 import { jobsMenu, cardsList, openCard, skipCard, unlockQuote, unlockConfirm, bookStart, slotWindow, bookSlot, type Say } from './employer-cards.ts';
 
 type Session = { state: string; data: Record<string, any> };
@@ -105,7 +106,7 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
 
   let missed = false;
   const miss = (hint?: string) => { missed = true; if (hint) say(hint); else say(FALLBACK, undefined, MENU); };
-  const action = m.actionId && /^(role|emp|card|slotwin|iv|job|alerts|menu):/.test(m.actionId) ? m.actionId : PREFILLED.find(([re]) => re.test(cmd))?.[1];
+  const action = m.actionId && /^(role|emp|card|slotwin|iv|job|alerts|menu|ai):/.test(m.actionId) ? m.actionId : PREFILLED.find(([re]) => re.test(cmd))?.[1];
 
   // Someone whose first message is already a menu choice gets that choice, not the greeting.
   if (s.state === 'new' && /^(find a job|hire staff)$/.test(cmd)) s.state = 'menu';
@@ -130,6 +131,12 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
     } else if (cmd === 'stop') {
       if (acct) setConsent(svc, acct.id, 'marketing', false);
       say('Done. You will not get job alerts. You will still get updates about jobs you applied to. Reply START to see the menu.');
+    } else if (cmd === 'my data') {
+      if (!acct) say('Resumix holds nothing about you yet.');
+      else myDataSummary(svc, acct, say);
+    } else if (cmd === 'saved' || cmd === 'saved jobs') {
+      if (!acct || acct.type !== 'candidate') say('You have no saved jobs. Reply MENU to find a job.');
+      else savedJobs(svc, acct, say);
     } else if (cmd === 'delete' || cmd === 'delete my data') {
       s.state = 'confirm_delete';
       say('This deletes your Resumix card, resume and applications. Reply DELETE YES to confirm, or MENU to go back.');
@@ -210,16 +217,17 @@ async function onAction(svc: Services, m: InboundMsg, id: string, acct: Account 
     if (acct) setConsent(svc, acct.id, 'marketing', false);
     return say('Done. You will not get job alerts. Reply START to see the menu.');
   }
-  if (kind === 'menu' && verb === 'jobs' || kind === 'job') {
+  if (kind === 'menu' && verb === 'jobs') {
     if (!acct || acct.type !== 'candidate') return say(FALLBACK, undefined, MENU);
     const card = svc.db.get<{ city: string | null }>('SELECT city FROM cards WHERE account_id = ?', acct.id);
     return listJobs(svc, acct, card?.city ?? null, s, say);
   }
-  if (kind === 'iv') {
-    // Interview confirm, can't make it and change time are built in sprint 2.
-    if (verb === 'ready') return say('Great, see you there. Send PERSON if anything changes.');
-    startHandoff(svc, phone, acct?.id ?? null, `interview ${verb === 'cant' ? "can't make it" : 'change time'} (${a1})`);
-    return say('Got it. Our team will help you pick a new time and reply here today.');
+  // Job seeker taps: interviews, jobs and AI interviews. Ids are re-checked against this account.
+  if (kind === 'iv' || kind === 'job' || kind === 'ai') {
+    if (!acct || acct.type !== 'candidate') return say(FALLBACK, undefined, MENU);
+    if (kind === 'iv') return interviewAction(svc, acct, verb, a1, a2, say);
+    if (kind === 'job') return jobAction(svc, acct, verb, a1, say);
+    return aiAction(svc, acct, verb, a1, say);
   }
   return say(FALLBACK, undefined, MENU);
 }

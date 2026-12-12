@@ -99,7 +99,7 @@ export class WhatsApp {
     const tpl = m.template ? TEMPLATES[m.template] : undefined;
     if (m.kind === 'template' && tpl?.category === 'marketing' && this.windowOpen(m.phone)) {
       const buttons = tpl.buttons.map((title, i) => ({ id: m.buttonIds?.[i] ?? `b${i + 1}`, title }));
-      return this.send({ phone: m.phone, accountId: m.accountId, kind: 'reply', template: m.template, body: tpl.text(m.params ?? []), buttons });
+      return this.send({ phone: m.phone, accountId: m.accountId, kind: 'reply', template: m.template, body: tpl.text(m.params ?? []), buttons, params: m.params, buttonIds: m.buttonIds });
     }
     return this.send(m);
   }

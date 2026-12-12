@@ -8,6 +8,9 @@ import { DAY, fmtIst, istDayKey, IST_OFFSET_MIN, MIN } from '../lib/time.ts';
 import { isValidGstin } from '../domain/profiles.ts';
 import { notFound, conflict } from '../lib/http.ts';
 import { CATEGORY_COST_PAISE } from '../integrations/whatsapp.ts';
+import { alertedToday, scoreJob } from '../domain/matching.ts';
+
+const ALERT_MIN_SCORE = 60;
 
 const SCAM_PATTERNS = [
   /registration\s*fee/i, /security\s*deposit/i, /pay\s*(rs\.?|₹|inr)\s*\d+/i, /processing\s*fee/i, /training\s*fee/i,
@@ -149,8 +152,21 @@ async function scheduler(svc: Services, task: Task) {
     });
     return 'expired, credits returned';
   }
+  if (kind === 'ai_interview_nudge') {
+    const ai = svc.db.get<any>(
+      `SELECT ai.*, a.phone, o.name AS org_name FROM ai_interviews ai JOIN accounts a ON a.id = ai.account_id
+       JOIN applications ap ON ap.id = ai.application_id JOIN jobs j ON j.id = ap.job_id JOIN organisations o ON o.id = j.org_id WHERE ai.id = ?`,
+      task.payload.ai_interview_id,
+    );
+    if (!ai || ai.status !== 'in_progress' || !ai.phone) return 'already finished';
+    const m = await svc.wa.sendNotice({
+      phone: ai.phone, accountId: ai.account_id, kind: 'template', template: 'resumix_finish_screen',
+      params: [ai.role, ai.org_name], buttonIds: [`ai:start:${ai.id}`, `ai:decline:${ai.id}`],
+    });
+    return `nudge ${m.status}`;
+  }
   const iv = svc.db.get<any>(
-    `SELECT i.*, j.title, o.name AS org_name, a.phone, o.owner_account_id, oa.phone AS employer_phone FROM interviews i JOIN jobs j ON j.id = i.job_id
+    `SELECT i.*, j.title, j.interview_type, o.name AS org_name, o.area AS org_area, o.city AS org_city, a.phone, o.owner_account_id, oa.phone AS employer_phone FROM interviews i JOIN jobs j ON j.id = i.job_id
      JOIN organisations o ON o.id = j.org_id JOIN accounts a ON a.id = i.candidate_account_id JOIN accounts oa ON oa.id = o.owner_account_id WHERE i.id = ?`,
     task.payload.interview_id,
   );
@@ -163,6 +179,17 @@ async function scheduler(svc: Services, task: Task) {
     });
     svc.db.run('UPDATE interviews SET reminder_sent_at = ? WHERE id = ?', svc.clock.now(), iv.id);
     return `reminder ${m.status}`;
+  }
+  if (kind === 'details') {
+    if (iv.status !== 'booked' || !iv.phone) return 'not booked any more';
+    const place = iv.interview_type === 'video' || iv.interview_type === 'phone'
+      ? `the employer will share the ${iv.interview_type === 'phone' ? 'call' : 'video call'} link here`
+      : [iv.org_area, iv.org_city].filter(Boolean).join(', ') || 'the employer will share the address here';
+    const m = await svc.wa.send({
+      phone: iv.phone, accountId: iv.candidate_account_id, kind: 'template', template: 'resumix_interview_details',
+      params: [iv.title, iv.org_name, place], buttonIds: [`iv:change:${iv.id}`],
+    });
+    return `details ${m.status}`;
   }
   if (kind === 'result_nudge') {
     if (iv.status !== 'booked') return 'result recorded';
@@ -180,23 +207,23 @@ async function scheduler(svc: Services, task: Task) {
 
 // ---- Growth department ------------------------------------------------------------------------
 
-/** Outreach drafter: finds candidates who asked for job alerts and drafts a send. Never sends on its own. */
+/** Outreach drafter: scores candidates for a new job and drafts an alert to good matches who asked
+ * for alerts (score 60+, at most one alert a day, not applied, not dismissed). Never sends on its own. */
 async function outreachDrafter(svc: Services, task: Task) {
   const job = svc.db.get<any>('SELECT * FROM jobs WHERE id = ?', task.payload.job_id);
   if (!job || job.status !== 'live') return 'job not live';
-  const skills = parseJson<string[]>(job.skills, []);
-  const rows = svc.db.all<{ account_id: string; phone: string; skills: string }>(
-    `SELECT c.account_id, a.phone, c.skills FROM cards c JOIN accounts a ON a.id = c.account_id
-     JOIN consents k ON k.account_id = a.id AND k.purpose = 'marketing' AND k.withdrawn_at IS NULL
-     WHERE a.status = 'active' AND LOWER(c.city) = LOWER(?) AND c.visibility = 'public'
-       AND a.id NOT IN (SELECT candidate_account_id FROM applications WHERE job_id = ?)`, job.city, job.id,
+  const scored = scoreJob(svc, job.id).filter((r) => r.score >= ALERT_MIN_SCORE);
+  const matches = scored.filter((r) =>
+    svc.db.get(`SELECT 1 FROM consents WHERE account_id = ? AND purpose = 'marketing' AND withdrawn_at IS NULL`, r.account_id) &&
+    !svc.db.get('SELECT 1 FROM applications WHERE job_id = ? AND candidate_account_id = ?', job.id, r.account_id) &&
+    !svc.db.get('SELECT 1 FROM job_matches WHERE job_id = ? AND card_id = ? AND dismissed_at IS NOT NULL', job.id, r.card_id) &&
+    !alertedToday(svc, r.account_id),
   );
-  const matches = rows.filter((r) => !skills.length || parseJson<string[]>(r.skills, []).some((s) => skills.includes(s)));
   if (!matches.length) return 'no matching candidates with alerts on';
   const cost = matches.length * CATEGORY_COST_PAISE.marketing;
   requestApproval(
     svc, 'outreach_send', `Send job alert: ${job.title} in ${job.city}`,
-    `${matches.length} candidates asked for alerts and match. WhatsApp cost about ₹${(cost / 100).toFixed(2)}.`,
+    `${matches.length} candidates asked for alerts and match ${ALERT_MIN_SCORE}% or more. WhatsApp cost about ₹${(cost / 100).toFixed(2)}.`,
     { job_id: job.id, account_ids: matches.slice(0, 1000).map((m) => m.account_id) }, 'outreach_drafter',
   );
   return `drafted alert to ${matches.length}`;
@@ -313,13 +340,16 @@ export async function decideApproval(svc: Services, id: string, approve: boolean
         let sent = 0;
         for (const accId of p.account_ids ?? []) {
           const acc = svc.db.get<{ phone: string }>(`SELECT phone FROM accounts WHERE id = ? AND status = 'active'`, accId);
-          if (!acc?.phone || !job) continue;
+          if (!acc?.phone || !job || alertedToday(svc, accId)) continue;
           const m = await svc.wa.send({
             phone: acc.phone, accountId: accId, kind: 'template', template: 'resumix_new_job_match',
             params: [job.title, [job.area, job.city].filter(Boolean).join(', '), `₹${job.salary_min.toLocaleString('en-IN')} to ₹${job.salary_max.toLocaleString('en-IN')}`],
             buttonIds: [`job:see:${job.id}`, 'alerts:stop'],
           });
-          if (m.status !== 'blocked') sent++;
+          if (m.status !== 'blocked') {
+            sent++;
+            svc.db.run('UPDATE job_matches SET alerted_at = ? WHERE job_id = ? AND account_id = ?', now, job.id, accId);
+          }
         }
         outcome = `approved, ${sent} queued`;
       }

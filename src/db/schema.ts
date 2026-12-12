@@ -377,6 +377,30 @@ CREATE TABLE wa_contacts (
 );
 ALTER TABLE applications ADD COLUMN employer_skipped_at INTEGER;
 `,
+  // 6: WhatsApp bot sprint 2. Saved jobs, job match scores (alerts and skips), interview confirm and
+  // reschedule counts.
+  `
+CREATE TABLE saved_jobs (
+  account_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (account_id, job_id)
+);
+CREATE TABLE job_matches (
+  job_id TEXT NOT NULL,
+  card_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  score INTEGER NOT NULL,
+  reasons TEXT NOT NULL DEFAULT '[]',
+  alerted_at INTEGER,
+  dismissed_at INTEGER,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (job_id, card_id)
+);
+CREATE INDEX job_matches_account ON job_matches(account_id, alerted_at);
+ALTER TABLE interviews ADD COLUMN confirmed_at INTEGER;
+ALTER TABLE interviews ADD COLUMN reschedule_count INTEGER NOT NULL DEFAULT 0;
+`,
 ];
 
 export function migrate(db: Db) {
