@@ -424,6 +424,104 @@ CREATE TABLE ratings (
   created_at INTEGER NOT NULL
 );
 `,
+  // 8: WhatsApp bot sprint 4. Colleges and agencies. A college has departments and students who
+  // joined with its invite code; employers ask it for campus drives. An agency's client workspaces
+  // are organisations of kind 'client' under it, so each client's jobs and candidates stay apart.
+  `
+ALTER TABLE organisations ADD COLUMN kind TEXT NOT NULL DEFAULT 'employer';
+ALTER TABLE organisations ADD COLUMN parent_org_id TEXT;
+ALTER TABLE organisations ADD COLUMN plan TEXT;
+ALTER TABLE organisations ADD COLUMN invite_code TEXT;
+ALTER TABLE organisations ADD COLUMN referred_by_org_id TEXT;
+ALTER TABLE organisations ADD COLUMN revenue_share_pct INTEGER NOT NULL DEFAULT 15;
+CREATE UNIQUE INDEX orgs_invite ON organisations(invite_code);
+CREATE INDEX orgs_parent ON organisations(parent_org_id);
+CREATE TABLE departments (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (org_id, name)
+);
+CREATE TABLE college_students (
+  org_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  department_id TEXT,
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY (org_id, account_id)
+);
+CREATE TABLE campus_requests (
+  id TEXT PRIMARY KEY,
+  college_org_id TEXT NOT NULL,
+  employer_org_id TEXT NOT NULL,
+  roles TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+  decided_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX campus_requests_open ON campus_requests(college_org_id, employer_org_id) WHERE status = 'pending';
+CREATE TABLE drives (
+  id TEXT PRIMARY KEY,
+  college_org_id TEXT NOT NULL,
+  request_id TEXT NOT NULL UNIQUE,
+  drive_date TEXT NOT NULL,
+  students INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled','done','cancelled')),
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE drive_slots (
+  drive_id TEXT NOT NULL,
+  employer_org_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'invited' CHECK (status IN ('invited','booked','declined')),
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (drive_id, employer_org_id)
+);
+CREATE TABLE active_workspace (
+  account_id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE screen_batches (
+  id TEXT PRIMARY KEY,
+  agency_org_id TEXT NOT NULL,
+  workspace_org_id TEXT NOT NULL,
+  total INTEGER NOT NULL,
+  credits INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','done')),
+  created_at INTEGER NOT NULL,
+  done_at INTEGER
+);
+CREATE TABLE screen_batch_items (
+  batch_id TEXT NOT NULL,
+  application_id TEXT NOT NULL,
+  PRIMARY KEY (batch_id, application_id)
+);
+CREATE INDEX screen_batch_items_app ON screen_batch_items(application_id);
+CREATE TABLE reports (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  owner_account_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('placement','client','bulk_screen')),
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  data TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX reports_org ON reports(org_id, kind, created_at);
+CREATE TABLE payouts (
+  id TEXT PRIMARY KEY,
+  partner_org_id TEXT NOT NULL,
+  period TEXT NOT NULL,
+  amount_paise INTEGER NOT NULL,
+  basis_paise INTEGER NOT NULL,
+  share_pct INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+  approval_id TEXT,
+  created_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  UNIQUE (partner_org_id, period)
+);
+`,
 ];
 
 export function migrate(db: Db) {

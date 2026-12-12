@@ -10,6 +10,9 @@ import { answerTicket } from '../domain/support.ts';
 import { DAY, IST_OFFSET_MIN, MIN, istDayKey } from '../lib/time.ts';
 import { REFUND_APPROVAL_THRESHOLD_CREDITS } from '../domain/pricing.ts';
 import { parseJson } from '../db/db.ts';
+import { normalizePhone } from '../domain/accounts.ts';
+import { setupOrg } from '../domain/campus.ts';
+import { addWorkspace, runPayouts, setReferrer } from '../domain/agency.ts';
 
 function todayStart(now: number) {
   const [y, m, d] = istDayKey(now).split('-').map(Number);
@@ -147,6 +150,29 @@ export function adminRoutes(r: Router<Services>) {
         `SELECT o.*, a.phone, (SELECT COUNT(*) FROM jobs WHERE org_id = o.id) AS jobs FROM organisations o JOIN accounts a ON a.id = o.owner_account_id ORDER BY o.created_at DESC LIMIT 200`,
       ).map((o: any) => ({ ...o, balance: ctx.env.wallet.balance(o.id).total })),
     });
+  });
+  /** Set up a college (with departments) or an agency (with a plan). Its owner signs in on WhatsApp. */
+  r.post('/api/admin/orgs/setup', async (ctx) => {
+    const me = await admin(ctx);
+    const b = requireFields(await body(ctx), { kind: 'string', name: 'string', city: 'string', phone: 'string', owner_name: 'string', plan: 'string?', departments: 'array?' });
+    const org = setupOrg(ctx.env, me.id, { ...b, phone: normalizePhone(b.phone) });
+    return json({ org }, 201);
+  });
+  r.post('/api/admin/orgs/:id/workspaces', async (ctx) => {
+    await admin(ctx);
+    const b = requireFields(await body(ctx), { name: 'string', city: 'string' });
+    return json({ workspace: addWorkspace(ctx.env, ctx.params.id, b) }, 201);
+  });
+  r.post('/api/admin/orgs/:id/referrer', async (ctx) => {
+    await admin(ctx);
+    const b = requireFields(await body(ctx), { partner_org_id: 'string', share_pct: 'number?' });
+    return json(setReferrer(ctx.env, ctx.params.id, b.partner_org_id, b.share_pct));
+  });
+  /** Work out partner payouts for a month. Each one waits in the approval queue; no money moves here. */
+  r.post('/api/admin/payouts/run', async (ctx) => {
+    const me = await admin(ctx);
+    const b = requireFields(await body(ctx), { period: 'string' });
+    return json({ payouts: runPayouts(ctx.env, me.id, b.period) });
   });
   r.get('/api/admin/jobs', async (ctx) => {
     await admin(ctx);

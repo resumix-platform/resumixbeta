@@ -19,7 +19,9 @@ export type Say = (body: string, buttons?: (string | Button)[], list?: List) => 
 type OwnedApp = { id: string; job_id: string; card_id: string; status: string; title: string; screen_score: number | null; screen_reasons: string | null; candidate_account_id: string; candidate_phone: string };
 
 export function employerOrg(svc: Services, emp: Account | null): OrgRow {
-  const org = emp?.type === 'employer' ? svc.db.get<OrgRow>('SELECT * FROM organisations WHERE owner_account_id = ?', emp.id) : undefined;
+  // An agency pays from its own agency wallet; its client workspaces are never picked here.
+  const kind = emp?.type === 'employer' ? 'employer' : emp?.type === 'agency' ? 'agency' : null;
+  const org = kind ? svc.db.get<OrgRow>('SELECT * FROM organisations WHERE owner_account_id = ? AND kind = ?', emp!.id, kind) : undefined;
   if (!org) throw notFound('Application not found');
   return org;
 }

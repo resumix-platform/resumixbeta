@@ -1,6 +1,7 @@
 // The WhatsApp conversation. One state machine per phone number, stored in wa_sessions.
 // English with a Tamil greeting (decided 11 Dec). Replies are free-form because the person wrote
 // to us in the last 24 hours; anything proactive uses approved templates elsewhere.
+import { agencyMenu, campusAction, campusCommand, collegeAction, collegeMenu, driveAction, joinCommand, partnerAction, reportAction, wsAction } from './org-flows.ts';
 import type { Services } from '../services.ts';
 import { findOrCreateAccount, setConsent, type Account } from '../domain/accounts.ts';
 import { attachResume, updateCard, upsertOrg } from '../domain/profiles.ts';
@@ -87,6 +88,11 @@ function saveSession(svc: Services, phone: string, s: Session) {
   );
 }
 
+function orgMenu(svc: Services, a: Account, say: Say) {
+  if (a.type === 'college') collegeMenu(svc, a, say);
+  else agencyMenu(svc, a, say);
+}
+
 /** Handles one inbound message and sends the replies. Returns the reply texts (for tests and the simulator). */
 export async function handleInbound(svc: Services, m: InboundMsg): Promise<string[]> {
   const replies: { body: string; buttons?: (string | Button)[]; list?: List }[] = [];
@@ -107,7 +113,7 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
 
   let missed = false;
   const miss = (hint?: string) => { missed = true; if (hint) say(hint); else say(FALLBACK, undefined, MENU); };
-  const action = m.actionId && /^(role|emp|card|slotwin|iv|job|alerts|menu|ai|pay|verify|person|res|rate|offer|bookallwin):/.test(m.actionId) ? m.actionId : PREFILLED.find(([re]) => re.test(cmd))?.[1];
+  const action = m.actionId && /^(role|emp|card|slotwin|iv|job|alerts|menu|ai|pay|verify|person|res|rate|offer|bookallwin|campus|drive|college|ws|rep|partner):/.test(m.actionId) ? m.actionId : PREFILLED.find(([re]) => re.test(cmd))?.[1];
 
   // Someone whose first message is already a menu choice gets that choice, not the greeting.
   if (s.state === 'new' && /^(find a job|hire staff)$/.test(cmd)) s.state = 'menu';
@@ -119,14 +125,27 @@ export async function handleInbound(svc: Services, m: InboundMsg): Promise<strin
       startHandoff(svc, phone, acct?.id ?? null, 'asked for a person');
       say(HANDOFF);
     } else if (/^(pay|fee|fees|money|payment|top up|topup|buy credits|credits|balance)$/.test(cmd)) {
-      if (acct?.type === 'employer' && /^(credits|balance)$/.test(cmd)) payBalance(svc, acct, say);
-      else if (acct?.type === 'employer') payPacks(svc, acct, say);
+      const payer = acct?.type === 'employer' || acct?.type === 'agency';
+      if (payer && /^(credits|balance)$/.test(cmd)) payBalance(svc, acct!, say);
+      else if (payer) payPacks(svc, acct!, say);
       else say(NO_FEES);
     } else if (cmd === 'report') {
       startHandoff(svc, phone, acct?.id ?? null, 'REPORT: possible scam or abuse');
       say('Thank you for telling us. Our team will look at it today and reply here. Do not pay anyone for a job.');
     } else if (/^(thanks|thank you|ok|okay|thx)\b/.test(cmd)) {
       say('You are welcome. Send MENU any time.');
+    } else if (/^join\s+[a-z0-9]{4,10}$/.test(cmd)) {
+      joinCommand(svc, acct, cmd.split(/\s+/)[1], say);
+    } else if (cmd === 'campus' && acct?.type === 'employer') {
+      campusCommand(svc, acct, say);
+    } else if (/^(students|clients|earnings)$/.test(cmd) && (acct?.type === 'college' || acct?.type === 'agency')) {
+      if (cmd === 'students' && acct.type === 'college') collegeAction(svc, acct, 'depts', '', say);
+      else if (cmd === 'clients' && acct.type === 'agency') wsAction(svc, acct, 'list', '', say);
+      else if (cmd === 'earnings' && acct.type === 'agency') partnerAction(svc, acct, say);
+      else orgMenu(svc, acct, say);
+    } else if (/^(hi|hello|hey|vanakkam|start|menu)\b/.test(cmd) && (acct?.type === 'college' || acct?.type === 'agency')) {
+      s.state = 'menu';
+      orgMenu(svc, acct, say);
     } else if (/^(hi|hello|hey|vanakkam|start|menu)\b/.test(cmd) || s.state === 'new') {
       s.state = 'menu';
       say(`${GREETING} What would you like to do?`, undefined, MENU);
@@ -227,8 +246,14 @@ async function onAction(svc: Services, m: InboundMsg, id: string, acct: Account 
     if (!acct || acct.type !== 'candidate') return say(FALLBACK, undefined, MENU);
     return offerAction(svc, acct, verb, a1, say);
   }
+  if (kind === 'college') return collegeAction(svc, acct, verb, a1, say);
+  if (kind === 'campus') return campusAction(svc, acct, verb, a1, a2, say);
+  if (kind === 'drive') return driveAction(svc, acct, verb, a1, a2, say);
+  if (kind === 'ws') return wsAction(svc, acct, verb, a1, say);
+  if (kind === 'rep' && verb === 'open') return reportAction(svc, acct, a1, say);
+  if (kind === 'partner') return partnerAction(svc, acct, say);
   if (kind === 'pay') {
-    if (acct?.type !== 'employer') return say(NO_FEES);
+    if (acct?.type !== 'employer' && acct?.type !== 'agency') return say(NO_FEES);
     if (verb === 'pack') return payPack(svc, acct, a1, say);
     if (verb === 'balance') return payBalance(svc, acct, say);
     return payPacks(svc, acct, say);

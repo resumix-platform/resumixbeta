@@ -14,7 +14,8 @@ export type Action =
   | 'boost_urgent'
   | 'boost_featured'
   | 'boost_same_day'
-  | 'extra_seat';
+  | 'extra_seat'
+  | 'bulk_screen';
 
 export const CREDIT_PRICES: Record<Action, number> = {
   job_post: 99, // extra job post, 30 days (after the free 3)
@@ -30,10 +31,23 @@ export const CREDIT_PRICES: Record<Action, number> = {
   boost_featured: 299,
   boost_same_day: 499,
   extra_seat: 299,
+  bulk_screen: 5, // agency bulk screen, per resume; no free allowance
 };
 
 /** Bulk screen and invite: 5 credits per resume (500 per 100). */
 export const BULK_SCREEN_PER_RESUME = 5;
+
+/** Agency plans (business plan): client workspaces each plan allows. Referral partners have none. */
+export const AGENCY_PLANS: Record<string, { name: string; workspaces: number; monthlyPaise: number }> = {
+  starter: { name: 'Starter', workspaces: 5, monthlyPaise: 2999_00 },
+  pro: { name: 'Pro', workspaces: 20, monthlyPaise: 7999_00 },
+  white_label: { name: 'White-label', workspaces: 1000, monthlyPaise: 14999_00 },
+  referral: { name: 'Referral partner', workspaces: 0, monthlyPaise: 0 },
+};
+/** College free tier: students who can join one college. */
+export const COLLEGE_FREE_STUDENTS = 2500;
+/** Partner revenue share on what referred businesses pay, before GST (business plan: 15 to 20%). */
+export const PARTNER_SHARE_PCT = 15;
 
 /** Free employer allowance each IST calendar month. Spent before any credits. */
 export const FREE_MONTHLY_QUOTA: Partial<Record<Action, number>> = {
@@ -58,6 +72,7 @@ export const LABELS: Record<Action, string> = {
   boost_featured: 'Featured boost, 7 days',
   boost_same_day: 'Same-day hire boost',
   extra_seat: 'Extra team seat, per month',
+  bulk_screen: 'Bulk AI screen, per resume',
 };
 
 export type Pack = { id: string; name: string; pricePaise: number; credits: number };

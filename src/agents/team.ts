@@ -12,6 +12,8 @@ import { rupees } from '../domain/pricing.ts';
 import { badRequest, notFound, conflict } from '../lib/http.ts';
 import { CATEGORY_COST_PAISE } from '../integrations/whatsapp.ts';
 import { alertedToday, scoreJob } from '../domain/matching.ts';
+import { placementReport } from '../domain/campus.ts';
+import { decidePayout, finishBatchIfDone } from '../domain/agency.ts';
 
 const ALERT_MIN_SCORE = 60;
 
@@ -54,6 +56,9 @@ async function screener(svc: Services, task: Task) {
     svc.db.run(`UPDATE applications SET screen_status = 'done', screen_score = ?, screen_reasons = ?, updated_at = ? WHERE id = ?`, result.score, JSON.stringify(result.reasons), svc.clock.now(), app.id);
     if (res!.status === 'reserved') svc.wallet.capture(res!.id);
   });
+  // An agency bulk screen: the last resume in the batch writes and sends the report.
+  const batch = svc.db.get<{ batch_id: string }>(`SELECT batch_id FROM screen_batch_items WHERE application_id = ? ORDER BY rowid DESC LIMIT 1`, app.id);
+  if (batch) await finishBatchIfDone(svc, batch.batch_id);
   return `scored ${result.score}`;
 }
 
@@ -331,6 +336,27 @@ async function chiefOfStaff(svc: Services) {
   return 'brief written';
 }
 
+const todayStartIst = (now: number) => { const [y, m, d] = istDayKey(now).split('-').map(Number); return Date.UTC(y, m - 1, d) - IST_OFFSET_MIN * MIN; };
+
+/** Reporter: every Monday from 9 AM, a placement report for each college set up before last Monday. */
+async function reporter(svc: Services) {
+  const now = svc.clock.now();
+  if (new Date(now + IST_OFFSET_MIN * MIN).getUTCDay() !== 1) return 'not Monday';
+  const day = istDayKey(now);
+  const colleges = svc.db.all<{ id: string; name: string; phone: string; owner: string }>(
+    `SELECT o.id, o.name, a.phone, a.id AS owner FROM organisations o JOIN accounts a ON a.id = o.owner_account_id
+     WHERE o.kind = 'college' AND o.created_at < ? AND EXISTS (SELECT 1 FROM college_students s WHERE s.org_id = o.id)`, todayStartIst(now) - 6 * DAY,
+  );
+  let sent = 0;
+  for (const c of colleges) {
+    const r = placementReport(svc, c.id, `rep_plc_${c.id}_${day}`);
+    if (!r.created) continue;
+    await svc.wa.send({ phone: c.phone, accountId: c.owner, kind: 'template', template: 'resumix_report_ready', params: ['placement', c.name], buttonIds: [`rep:open:${r.id}`] });
+    sent++;
+  }
+  return `${sent} placement reports`;
+}
+
 export const AGENTS: AgentDef[] = [
   { name: 'chief_of_staff', title: 'Chief of Staff', department: 'Office of the founder', director: 'Founder', description: 'Writes the 8 AM brief: yesterday in numbers, approvals and alerts.', dailyActions: 5, dailyPaise: 2000, schedule: 'daily@8', run: chiefOfStaff },
   { name: 'screener', title: 'Screener', department: 'Hiring', director: 'Chief of Staff', description: 'Scores each applicant 0-100 with 3 reasons. Never sees photo, gender, age, religion, caste or marital status.', dailyActions: 5000, dailyPaise: 30000, run: screener },
@@ -341,6 +367,7 @@ export const AGENTS: AgentDef[] = [
   { name: 'outreach_drafter', title: 'Outreach drafter', department: 'Growth', director: 'Chief of Staff', description: 'Drafts job alerts for candidates who opted in. Every send waits for the founder.', dailyActions: 500, dailyPaise: 0, run: outreachDrafter },
   { name: 'support', title: 'Support agent', department: 'Operations', director: 'Chief of Staff', description: 'Answers common questions with approved text and escalates money and complaints.', dailyActions: 50, dailyPaise: 0, schedule: 'hourly', run: supportAgent },
   { name: 'reconciler', title: 'Ledger reconciler', department: 'Finance', director: 'Chief of Staff', description: 'Expires old credits, checks every wallet adds up, releases stale holds.', dailyActions: 5, dailyPaise: 0, schedule: 'daily@2', run: reconciler },
+  { name: 'reporter', title: 'Reporter', department: 'Colleges and agencies', director: 'Chief of Staff', description: 'Writes the Monday placement report for each college and sends it to the placement officer.', dailyActions: 200, dailyPaise: 0, schedule: 'daily@9', run: reporter },
   { name: 'cost_watchdog', title: 'Cost watchdog', department: 'Finance', director: 'Chief of Staff', description: 'Warns at 80% of the WhatsApp and AI daily caps.', dailyActions: 50, dailyPaise: 0, schedule: 'hourly', run: costWatchdog },
 ];
 
@@ -416,6 +443,9 @@ export async function decideApproval(svc: Services, id: string, approve: boolean
       break;
     case 'refund':
       if (approve) svc.wallet.release(p.reservation_id, adminId, { allowCaptured: true, reason: note || 'refund approved by founder' });
+      break;
+    case 'partner_payout':
+      await decidePayout(svc, a.payload, approve);
       break;
   }
   svc.db.run(`UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ?`, approve ? 'approved' : 'rejected', adminId, now, (opts.needsMore && !approve ? `needs more: ${note}` : note) || null, id);
