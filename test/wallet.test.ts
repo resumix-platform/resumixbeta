@@ -13,10 +13,10 @@ function setup(start = Date.UTC(2026, 11, 11, 6, 0)) {
 test('free monthly allowance is used before credits', () => {
   const { w } = setup();
   w.grant('org1', 'paid', 100, { source: 'test', actor: 't' });
-  for (let i = 0; i < 50; i++) w.charge('org1', 'card_unlock', { idemKey: `u${i}`, actor: 't' });
-  assert.equal(w.balance('org1').total, 100, '50 free unlocks cost nothing');
-  w.charge('org1', 'card_unlock', { idemKey: 'u50', actor: 't' });
-  assert.equal(w.balance('org1').total, 95, '51st unlock costs 5 credits');
+  for (let i = 0; i < 15; i++) w.charge('org1', 'card_unlock', { idemKey: `u${i}`, actor: 't' });
+  assert.equal(w.balance('org1').total, 100, '15 free unlocks cost nothing');
+  w.charge('org1', 'card_unlock', { idemKey: 'u15', actor: 't' });
+  assert.equal(w.balance('org1').total, 95, '16th unlock costs 5 credits');
 });
 
 test('idempotency key never charges twice', () => {
@@ -75,8 +75,8 @@ test('expired lots are zeroed and the ledger still reconciles', () => {
 test('allowance resets with the IST month', () => {
   const { w, clock } = setup(Date.UTC(2026, 11, 31, 17, 0)); // 31 Dec 10:30 PM IST
   w.grant('org1', 'paid', 500, { source: 'pay', actor: 't' });
-  for (let i = 0; i < 5; i++) w.charge('org1', 'ai_screen', { idemKey: `s${i}`, actor: 't' });
-  w.charge('org1', 'ai_screen', { idemKey: 's5', actor: 't' });
+  for (let i = 0; i < 3; i++) w.charge('org1', 'ai_screen', { idemKey: `s${i}`, actor: 't' });
+  w.charge('org1', 'ai_screen', { idemKey: 's3', actor: 't' });
   assert.equal(w.balance('org1').total, 497);
   clock.t += 2 * 3600_000; // now 1 Jan IST
   w.charge('org1', 'ai_screen', { idemKey: 's6', actor: 't' });

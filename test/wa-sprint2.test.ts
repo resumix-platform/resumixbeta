@@ -148,7 +148,8 @@ test('job alerts go only to good matches who opted in, once a day, after the fou
   await candidate(t, '919833300004', 'Weak Match', 'Cooking', false);
   await candidate(t, '919833300005', 'No Consent', 'Billing, Tally, Excel', false);
   for (const p of ['919833300003', '919833300004']) setConsent(t.svc, acct(t, p).id, 'marketing', true);
-  const { jobId, admin } = await employerWithLiveJob(t, EMP);
+  const { jobId, admin, orgId } = await employerWithLiveJob(t, EMP);
+  t.svc.wallet.grant(orgId, 'paid', 200, { source: 'test', actor: 't' }); // second job post is paid
   t.clock.t += 6 * MIN;
   await t.agents();
   const ap = (await t.call('GET', '/api/admin/approvals', undefined, admin)).data.approvals.find((a: any) => a.kind === 'outreach_send');

@@ -27,7 +27,7 @@ test('template registry matches the 22 templates in WhatsApp Manager', () => {
   assert.equal(TEMPLATES.resumix_interview_booked.status, 'approved');
   assert.deepEqual(TEMPLATES.resumix_interview_booked.params, ['employer', 'role', 'time']);
   assert.equal(TEMPLATES.resumix_new_applicants.status, 'pending');
-  assert.equal(TEMPLATES.resumix_result_selected.category, 'marketing');
+  assert.equal(TEMPLATES.resumix_result_selected.category, 'utility');
   assert.equal(names.filter((n) => TEMPLATES[n].status === 'approved').length, 14);
   for (const old of ['resumix_shortlisted', 'resumix_result', 'resumix_new_applicant', 'resumix_job_alert', 'resumix_application_received'])
     assert.equal(TEMPLATES[old], undefined, old);

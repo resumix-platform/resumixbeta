@@ -18,7 +18,7 @@ export type Action =
   | 'bulk_screen';
 
 export const CREDIT_PRICES: Record<Action, number> = {
-  job_post: 99, // extra job post, 30 days (after the free 3)
+  job_post: 99, // job post, 30 days (after the free one each month)
   card_unlock: 5,
   ai_screen: 3,
   ai_interview_text: 39,
@@ -49,14 +49,26 @@ export const COLLEGE_FREE_STUDENTS = 2500;
 /** Partner revenue share on what referred businesses pay, before GST (business plan: 15 to 20%). */
 export const PARTNER_SHARE_PCT = 15;
 
-/** Free employer allowance each IST calendar month. Spent before any credits. */
+/**
+ * Free employer allowance each IST calendar month: enough for one real hire, then credits.
+ * Decided 16 Dec 2026 (growth audit): the old allowance (3 posts, 50 unlocks, 50 WhatsApp
+ * messages, 20 slots, 5 screens) was worth 812 credits a month and covered a micro employer's
+ * whole hiring, so almost nobody needed a pack. One typical hire uses about 254 credits
+ * (1 post, 15 unlocks, 10 screens, 5 slots); this allowance covers the start of it.
+ * Interview slot credits are only kept when the candidate came, so free slots are cheap to give.
+ * WhatsApp hiring updates are included in the actions above and never charged per message.
+ */
 export const FREE_MONTHLY_QUOTA: Partial<Record<Action, number>> = {
-  job_post: 3,
-  card_unlock: 50,
-  wa_utility: 50,
-  interview_slot: 20,
-  ai_screen: 5,
+  job_post: 1,
+  card_unlock: 15,
+  interview_slot: 5,
+  ai_screen: 3,
 };
+
+/** Credits the free allowance is worth each month (for the landing page and the admin view). */
+export function freeQuotaCredits(): number {
+  return (Object.entries(FREE_MONTHLY_QUOTA) as [Action, number][]).reduce((s, [a, n]) => s + n * CREDIT_PRICES[a], 0);
+}
 
 export const LABELS: Record<Action, string> = {
   job_post: 'Job post (30 days)',

@@ -24,15 +24,18 @@ export const TEMPLATES: Record<string, TemplateDef> = {
   // Approved
   resumix_login_otp: t('authentication', 'approved', ['code'], [], ([c]) => `${c} is your Resumix sign-in code. It expires in 10 minutes. Do not share it.`),
   resumix_interview_booked: t('utility', 'approved', ['employer', 'role', 'time'], ['Change time'], ([e, r, w]) => `Your interview with ${e} for ${r} is booked for ${w}.`),
-  resumix_result_selected: t('marketing', 'approved', ['employer', 'role'], [], ([e, r]) => `Congratulations! ${e} has selected you for ${r}.`),
-  resumix_result_not_selected: t('marketing', 'approved', ['employer', 'role', 'jobs'], ['See jobs'], ([e, r, n]) => `${e} has chosen another candidate for ${r}. There are ${n} more jobs for you on Resumix.`),
-  resumix_shortlist_ready: t('marketing', 'approved', ['role', 'count', 'top', 'reason'], [], ([r, n, top, why]) => `Your shortlist for ${r} is ready: ${n} candidates. Top pick: ${top}, ${why}.`),
+  // 16 Dec 2026 growth audit: these five are about the candidate's own application or the employer's
+  // own account, so they belong in utility (₹0.115) not marketing (₹0.8631). All Resumix templates were
+  // deleted in Vezly on 13 Dec, so every template here must be filed again before launch.
+  resumix_result_selected: t('utility', 'approved', ['employer', 'role'], [], ([e, r]) => `Congratulations! ${e} has selected you for ${r}.`),
+  resumix_result_not_selected: t('utility', 'approved', ['employer', 'role'], ['See jobs'], ([e, r]) => `${e} has chosen another candidate for ${r}. Thank you for coming to the interview.`),
+  resumix_shortlist_ready: t('utility', 'approved', ['role', 'count', 'top', 'reason'], [], ([r, n, top, why]) => `Your shortlist for ${r} is ready: ${n} candidates. Top pick: ${top}, ${why}.`),
   resumix_new_job_match: t('marketing', 'approved', ['role', 'area', 'salary'], ['See job', 'Stop job alerts'], ([r, a, s]) => `New job for you: ${r} in ${a}, ${s}.`),
   resumix_candidate_confirmed: t('utility', 'approved', ['name', 'role', 'time'], ['See card', 'Reschedule'], ([n, r, w]) => `${n} confirmed the interview for ${r} at ${w}.`),
   resumix_candidate_cant_make_it: t('utility', 'approved', ['name', 'role', 'time'], ['Pick new time', 'Skip', 'Next candidate'], ([n, r, w]) => `${n} can't make the interview for ${r} at ${w}.`),
   resumix_verification_needs_more: t('utility', 'approved', ['business'], ['Send again', 'Talk to us'], ([b]) => `We need one more document to verify ${b}.`),
-  resumix_low_credits: t('marketing', 'approved', ['balance'], ['Top up', 'See balance'], ([b]) => `Your Resumix balance is ${b} credits.`),
-  resumix_finish_screen: t('marketing', 'approved', ['role', 'employer'], ['Start screen', 'Not interested'], ([r, e]) => `Finish your short screen for ${r} at ${e} so they can see your answers.`),
+  resumix_low_credits: t('utility', 'approved', ['balance'], ['Top up', 'See balance'], ([b]) => `Your Resumix balance is ${b} credits.`),
+  resumix_finish_screen: t('utility', 'approved', ['role', 'employer'], ['Start screen', 'Not interested'], ([r, e]) => `Finish your short screen for ${r} at ${e} so they can see your answers.`),
   resumix_card_unlocked: t('utility', 'approved', ['employer', 'role'], ['See job'], ([e, r]) => `${e} opened your card for ${r} and may call you.`),
   resumix_campus_drive: t('marketing', 'approved', ['college', 'date', 'count'], ['Book slot', 'Not now'], ([c, d, n]) => `${c} has a campus drive on ${d} with ${n} students.`),
   resumix_partner_payout: t('utility', 'approved', ['amount', 'period'], ['See earnings'], ([a, p]) => `Your Resumix partner payout of ${a} for ${p} is on its way.`),

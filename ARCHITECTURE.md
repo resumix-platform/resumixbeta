@@ -43,8 +43,10 @@ Decisions taken by Claude under Vinoth's standing preference are marked **[decid
 * **[decided] Pricing doc credit list:** card unlock 5, AI screen 3, AI text interview 39, bulk screen 5 per
   resume, slot with reminders 10, extra job post 99, voice interview 149, utility message 1,
   marketing message 3, boosts 149/299/499, AI job description free. One credit = ₹1 before GST.
-* **Free employer allowance every calendar month (IST):** 3 job posts, 50 card unlocks, 50 WhatsApp
-  messages, 20 interview slots, 5 AI screens. The allowance is spent first.
+* **Free employer allowance every calendar month (IST):** 1 job post, 15 card unlocks, 5 interview
+  slots, 3 AI screens (233 credits). The allowance is spent first. **[decided 16 Dec 2026]** cut from
+  3/50/20/5 plus 50 WhatsApp messages (812 credits), which covered a micro employer's whole month.
+  WhatsApp hiring updates are part of each action and never charged per message.
 * **Credit lots:** every grant (purchase, bonus, refund) is a lot with a bucket and an expiry
   (paid 12 months, bonus/earned 3 months). Spending order: allowance → plan → bonus → paid, oldest
   expiry first inside a bucket.

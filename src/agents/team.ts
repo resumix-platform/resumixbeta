@@ -137,10 +137,10 @@ async function notifier(svc: Services, task: Task) {
       `SELECT ap.*, j.title, j.city, o.name AS org_name, a.phone FROM applications ap JOIN jobs j ON j.id = ap.job_id
        JOIN organisations o ON o.id = j.org_id JOIN accounts a ON a.id = ap.candidate_account_id WHERE ap.id = ?`, task.payload.application_id);
     if (!app?.phone) return 'candidate gone';
-    // Meta filed both result templates as marketing. Inside the 24-hour window we reply free-form
-    // instead, so a candidate without marketing consent still hears the result.
+    // Both result templates are utility (about the candidate's own application). Inside the 24-hour
+    // window sendNotice replies free-form, which costs less than a template.
     const hired = task.payload.outcome === 'hired';
-    const params = hired ? [app.org_name, app.title] : [app.org_name, app.title, String(svc.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM jobs WHERE status = 'live' AND city = ?`, app.city)!.n)];
+    const params = [app.org_name, app.title];
     const m = await svc.wa.sendNotice({ phone: app.phone, accountId: app.candidate_account_id, kind: 'template', template: hired ? 'resumix_result_selected' : 'resumix_result_not_selected', params, buttonIds: hired ? [] : ['menu:jobs'] });
     svc.db.run(`UPDATE interviews SET result_sent_at = ? WHERE application_id = ?`, svc.clock.now(), app.id);
     return `result sent (${m.status})`;

@@ -80,7 +80,7 @@ test('low credits notice goes once a day when the balance drops under 20', async
   assert.equal(m.length, 1);
   assert.deepEqual(JSON.parse(m[0].payload).params, ['2']);
   assert.deepEqual(ids(m[0]), ['pay:packs', 'pay:balance']);
-  t.svc.wallet.reserve(orgId, 'job_post', { idemKey: 'k4', actor: 't' });
+  t.svc.wallet.reserve(orgId, 'ai_screen', { idemKey: 'k4', actor: 't' });
   await t.agents();
   assert.equal(tpl(t, EMP, 'resumix_low_credits').length, 1, 'once a day');
 });

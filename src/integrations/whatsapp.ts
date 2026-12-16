@@ -15,13 +15,19 @@ import { type Clock, HOUR, inQuietHours, istDayKey, quietHoursEnd, IST_OFFSET_MI
 export type { Category } from '../whatsapp/templates.ts';
 export { TEMPLATES } from '../whatsapp/templates.ts';
 
-/** Approximate Meta prices for India in paise, used for caps and the cost dashboard. */
+/**
+ * Meta prices for India in paise (rounded up), used for caps and the cost dashboard.
+ * From 1 Oct 2026: marketing ₹0.8631, utility and authentication ₹0.115, and utility templates are
+ * charged even inside the 24-hour window. Service replies are free for the first
+ * SERVICE_FREE_PER_MONTH each month per number, then cost the same as utility.
+ */
 export const CATEGORY_COST_PAISE: Record<Category, number> = {
   authentication: 12,
   utility: 12,
-  marketing: 79,
-  service: 0,
+  marketing: 87,
+  service: 12,
 };
+export const SERVICE_FREE_PER_MONTH = 1000;
 
 /** WhatsApp limits: 3 reply buttons of 20 characters; lists of up to 10 rows of 24 characters. */
 export type Button = { id: string; title: string };
@@ -104,7 +110,9 @@ export class WhatsApp {
    */
   async sendNotice(m: OutMessage): Promise<MessageRow> {
     const tpl = m.template ? TEMPLATES[m.template] : undefined;
-    if (m.kind === 'template' && tpl?.category === 'marketing' && this.windowOpen(m.phone)) {
+    // Inside the 24-hour window a free-form reply is a service message (free for the first 1,000 a month),
+    // while a marketing or utility template is charged there since 1 Oct 2026. So reply free-form.
+    if (m.kind === 'template' && (tpl?.category === 'marketing' || tpl?.category === 'utility') && this.windowOpen(m.phone)) {
       const buttons = tpl.buttons.map((title, i) => ({ id: m.buttonIds?.[i] ?? `b${i + 1}`, title }));
       return this.send({ phone: m.phone, accountId: m.accountId, kind: 'reply', template: m.template, body: tpl.text(m.params ?? []), buttons, params: m.params, buttonIds: m.buttonIds });
     }
@@ -148,7 +156,7 @@ export class WhatsApp {
     } else if (category !== 'authentication' && this.sentLastHour(m.phone) >= this.cfg.caps.waMessagesPerHourPerAccount) {
       status = 'blocked';
       error = 'hourly_cap';
-    } else if (this.spentToday() + CATEGORY_COST_PAISE[category] > this.cfg.caps.waDailyPaiseCap) {
+    } else if (this.spentToday() + this.costFor(category) > this.cfg.caps.waDailyPaiseCap) {
       status = 'blocked';
       error = 'daily_spend_cap';
       this.onAlert('critical', `WhatsApp daily spend cap reached (₹${this.cfg.caps.waDailyPaiseCap / 100}). Sending stopped until tomorrow.`);
@@ -193,7 +201,7 @@ export class WhatsApp {
   }
 
   private async deliver(row: MessageRow) {
-    const cost = CATEGORY_COST_PAISE[(row.category as Category) ?? 'service'] ?? 0;
+    const cost = this.costFor((row.category as Category) ?? 'service');
     if (this.dryRun) {
       this.db.run(`UPDATE messages SET status = 'dry_run', cost_paise = ? WHERE id = ?`, cost, row.id);
       return;
@@ -331,6 +339,20 @@ export class WhatsApp {
       `SELECT COUNT(*) AS n FROM messages WHERE phone = ? AND direction = 'out' AND status IN ('sent','delivered','read','dry_run','queued') AND created_at > ?`,
       phone, this.clock.now() - HOUR,
     )!.n;
+  }
+
+  /** Cost of one more message in this category now: service replies are free until the monthly allowance is used. */
+  costFor(category: Category): number {
+    if (category !== 'service') return CATEGORY_COST_PAISE[category] ?? 0;
+    const now = this.clock.now();
+    const [y, mo] = istDayKey(now).split('-').map(Number);
+    const start = Date.UTC(y, mo - 1, 1) - IST_OFFSET_MIN * MIN;
+    const used = this.db.get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM messages WHERE direction = 'out' AND category = 'service'
+         AND status IN ('sent','delivered','read','dry_run') AND created_at >= ?`,
+      start,
+    )!.n;
+    return used < SERVICE_FREE_PER_MONTH ? 0 : CATEGORY_COST_PAISE.service;
   }
 
   /** Spend today (IST day), counting dry-run estimates so the cap can be tested before launch. */

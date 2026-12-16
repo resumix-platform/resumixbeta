@@ -95,7 +95,8 @@ test('full hiring loop: post, apply, screen, unlock, shortlist, book, hire', asy
 
 test('scam job is held for review, not published', async () => {
   const t = setup();
-  const { emp, admin } = await employerWithLiveJob(t);
+  const { emp, admin, orgId } = await employerWithLiveJob(t);
+  t.svc.wallet.grant(orgId, 'paid', 200, { source: 'test', actor: 't' }); // the free job post is used
   const bad = await t.call('POST', '/api/employer/jobs', {
     title: 'Data entry from home', city: 'Chennai', salary_min: 40000, salary_max: 90000, skills: ['typing'],
     description: 'Pay a registration fee of Rs 2000 to join. Call 9876543210 now.',
