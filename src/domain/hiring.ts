@@ -160,6 +160,7 @@ export function myApplications(svc: Services, a: Account) {
   return svc.db.all(
     `SELECT ap.id, ap.status, ap.created_at, ap.updated_at, j.id AS job_id, j.title, j.city, j.salary_min, j.salary_max, o.name AS org_name,
             i.id AS interview_id, i.starts_at AS interview_at, i.status AS interview_status,
+            CASE WHEN i.status = 'booked' THEN i.checkin_code END AS interview_checkin_code,
             ai.id AS ai_interview_id, ai.status AS ai_interview_status
      FROM applications ap JOIN jobs j ON j.id = ap.job_id JOIN organisations o ON o.id = j.org_id
      LEFT JOIN interviews i ON i.application_id = ap.id
@@ -203,7 +204,7 @@ export function applicants(svc: Services, a: Account, jobId: string) {
       ai_score: ap.screen_score,
       ai_reasons: parseJson<string[]>(ap.screen_reasons, []),
       card: employerCardView(svc, org.id, ap.card_id),
-      interview: svc.db.get('SELECT id, starts_at, status, outcome FROM interviews WHERE application_id = ?', ap.id) ?? null,
+      interview: svc.db.get('SELECT id, starts_at, status, outcome, checked_in_at FROM interviews WHERE application_id = ?', ap.id) ?? null,
       ai_interview: svc.db.get('SELECT id, status, score, summary FROM ai_interviews WHERE application_id = ?', ap.id) ?? null,
     })),
   };
@@ -292,7 +293,9 @@ export async function bookForCandidate(svc: Services, emp: Account, appId: strin
   const app = svc.db.get<BookableApp>(BOOKABLE_SQL, appId);
   if (!app || app.org_id !== org.id) throw notFound('Application not found');
   if (!['applied', 'shortlisted', 'invited'].includes(app.status)) throw conflict('bad_status', `This candidate is already ${statusWord(app.status)}`);
-  return bookCore(svc, app, slotId, emp.id);
+  // The check-in code is the candidate's proof they came, so the employer never gets it back.
+  const { checkin_code: _code, ...iv } = await bookCore(svc, app, slotId, emp.id) as { id: string; starts_at: number; checkin_code?: string };
+  return iv;
 }
 
 const statusWord = (s: string) => s.replace('_', ' ');
@@ -315,13 +318,13 @@ async function bookCore(svc: Services, app: BookableApp, slotId: string, actor: 
     const res = svc.wallet.reserve(app.org_id, 'interview_slot', { idemKey, actor, ref: ivId });
     if (old) {
       svc.db.run(
-        `UPDATE interviews SET slot_id = ?, starts_at = ?, status = 'booked', reservation_id = ?, confirmed_at = NULL, reschedule_count = 0, reminder_sent_at = NULL, result_sent_at = NULL WHERE id = ?`,
-        slotId, slot.starts_at, res.id, ivId,
+        `UPDATE interviews SET slot_id = ?, starts_at = ?, status = 'booked', reservation_id = ?, confirmed_at = NULL, reschedule_count = 0, reminder_sent_at = NULL, result_sent_at = NULL, checkin_code = ?, checked_in_at = NULL WHERE id = ?`,
+        slotId, slot.starts_at, res.id, checkinCode(), ivId,
       );
     } else {
       svc.db.run(
-        `INSERT INTO interviews (id, application_id, job_id, candidate_account_id, slot_id, starts_at, reservation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        ivId, app.id, app.job_id, app.candidate_account_id, slotId, slot.starts_at, res.id, now,
+        `INSERT INTO interviews (id, application_id, job_id, candidate_account_id, slot_id, starts_at, reservation_id, checkin_code, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ivId, app.id, app.job_id, app.candidate_account_id, slotId, slot.starts_at, res.id, checkinCode(), now,
       );
     }
     svc.db.run(`UPDATE applications SET status = 'booked', updated_at = ? WHERE id = ?`, now, app.id);
@@ -454,12 +457,13 @@ export async function rescheduleInterview(svc: Services, a: Account, ivId: strin
 /** Employer records how the interview went. Hired or not selected captures the slot credits. */
 export function recordOutcome(svc: Services, a: Account, interviewId: string, outcome: 'hired' | 'not_selected' | 'no_show') {
   const org = orgFor(svc, a);
-  const iv = svc.db.get<{ id: string; application_id: string; job_id: string; candidate_account_id: string; reservation_id: string | null; status: string; starts_at: number }>(
+  const iv = svc.db.get<{ id: string; application_id: string; job_id: string; candidate_account_id: string; reservation_id: string | null; status: string; starts_at: number; checked_in_at: number | null }>(
     'SELECT i.* FROM interviews i JOIN jobs j ON j.id = i.job_id WHERE i.id = ? AND j.org_id = ?', interviewId, org.id,
   );
   if (!iv) throw notFound('Interview not found');
   if (iv.status !== 'booked') throw conflict('already_recorded', 'The result is already recorded');
   if (iv.starts_at > svc.clock.now()) throw conflict('not_yet', 'You can record the result after the interview starts');
+  if (outcome === 'no_show' && iv.checked_in_at) throw conflict('checked_in', 'The candidate checked in with their code, so they came. Pick Hired or Not selected.');
   const now = svc.clock.now();
   let offerId: string | null = null;
   svc.db.tx(() => {
@@ -546,4 +550,37 @@ export function declineAiInterview(svc: Services, a: Account, id: string) {
     svc.db.run(`UPDATE agent_tasks SET status = 'cancelled' WHERE status = 'pending' AND task_key IN (?, ?)`, `aii_nudge:${id}`, `aii_expire:${id}`);
   });
   return { ok: true };
+}
+
+// ---- Interview check-in ------------------------------------------------------------------------
+// The candidate gets a 4-digit code with the interview details and tells it to the employer on
+// arrival. A checked-in interview cannot be marked "did not come", so the slot credit is kept
+// only for real visits and both sides have proof the visit happened.
+
+/** Check-in opens this long before the start and closes this long after it. */
+export const CHECKIN_OPENS_BEFORE = HOUR;
+export const CHECKIN_CLOSES_AFTER = 6 * HOUR;
+
+export function checkinCode(): string {
+  const n = new Uint32Array(1);
+  crypto.getRandomValues(n);
+  return String(1000 + (n[0] % 9000));
+}
+
+export function checkIn(svc: Services, a: Account, interviewId: string, code: string) {
+  const org = orgFor(svc, a);
+  const iv = svc.db.get<{ id: string; status: string; starts_at: number; checkin_code: string | null; checked_in_at: number | null }>(
+    'SELECT i.* FROM interviews i JOIN jobs j ON j.id = i.job_id WHERE i.id = ? AND j.org_id = ?', interviewId, org.id,
+  );
+  if (!iv) throw notFound('Interview not found');
+  if (iv.checked_in_at) return { ok: true, checked_in_at: iv.checked_in_at };
+  if (iv.status !== 'booked') throw conflict('not_booked', 'This interview is not booked any more');
+  const now = svc.clock.now();
+  if (now < iv.starts_at - CHECKIN_OPENS_BEFORE) throw conflict('too_early', 'Check-in opens 1 hour before the interview');
+  if (now > iv.starts_at + CHECKIN_CLOSES_AFTER) throw conflict('too_late', 'Check-in closed 6 hours after the interview time');
+  svc.limit(`checkin:${iv.id}`, 5, HOUR);
+  if (!iv.checkin_code || String(code).trim() !== iv.checkin_code) throw badRequest('wrong_code', 'That code does not match. Ask the candidate for the 4-digit code in their interview details.');
+  svc.db.run('UPDATE interviews SET checked_in_at = ? WHERE id = ?', now, iv.id);
+  svc.track('interview_checkin', a.id, { interview_id: iv.id });
+  return { ok: true, checked_in_at: now };
 }

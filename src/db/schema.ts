@@ -527,6 +527,11 @@ CREATE TABLE payouts (
 ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX messages_held ON messages(status, phone, created_at);
 `,
+  // 10: interview check-in code, proof that the candidate came (growth audit, 16 Dec 2026)
+  `
+ALTER TABLE interviews ADD COLUMN checkin_code TEXT;
+ALTER TABLE interviews ADD COLUMN checked_in_at INTEGER;
+`,
 ];
 
 export function migrate(db: Db) {

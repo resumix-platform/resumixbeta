@@ -11,6 +11,7 @@ import { LOW_CREDITS_AT } from '../domain/wallet.ts';
 import { rupees } from '../domain/pricing.ts';
 import { badRequest, notFound, conflict } from '../lib/http.ts';
 import { CATEGORY_COST_PAISE } from '../integrations/whatsapp.ts';
+import { findUdyam, gstinChecksumOk, namesMatch, type KybCheck } from '../integrations/kyb.ts';
 import { alertedToday, scoreJob } from '../domain/matching.ts';
 import { placementReport } from '../domain/campus.ts';
 import { decidePayout, finishBatchIfDone } from '../domain/agency.ts';
@@ -107,15 +108,38 @@ export function rejectJob(svc: Services, jobId: string, note: string) {
   });
 }
 
-/** Verifier: checks the GSTIN shape, then hands the document check to a person (no paid GST API in v0.1). */
+/**
+ * Verifier: checks the GSTIN shape and check digit for free. With a GST lookup configured, an active
+ * GSTIN whose name matches is verified without a person; everything else goes to the founder.
+ */
 async function verifier(svc: Services, task: Task) {
   const org = svc.db.get<any>('SELECT * FROM organisations WHERE id = ?', task.payload.org_id);
   if (!org || org.verification !== 'pending') return 'nothing to verify';
   const notes: string[] = [];
-  if (org.gstin) notes.push(isValidGstin(org.gstin) ? `GSTIN ${org.gstin} has a valid format; check it on the GST portal` : `GSTIN ${org.gstin} has a bad format`);
+  let lookup: { ok: boolean; note: string } | null = null;
+  if (org.gstin) {
+    if (!isValidGstin(org.gstin)) notes.push(`GSTIN ${org.gstin} has a bad format`);
+    else if (!gstinChecksumOk(org.gstin)) notes.push(`GSTIN ${org.gstin} fails its check digit, so it is mistyped or made up`);
+    else {
+      notes.push(`GSTIN ${org.gstin} has a valid format and check digit`);
+      if (svc.kyb) {
+        const r: KybCheck = await svc.kyb.checkGstin(org.gstin).catch((): KybCheck => ({ status: 'error' }));
+        const onRecord = r.legalName ?? r.tradeName;
+        const match = r.status === 'active' && (namesMatch(org.name, r.legalName) || namesMatch(org.name, r.tradeName));
+        lookup = { ok: match, note: `${svc.kyb.name}: ${r.status}${onRecord ? `, registered as ${onRecord}` : ''}` };
+        notes.push(lookup.note);
+      } else notes.push('check it on the GST portal');
+    }
+  }
+  const udyam = findUdyam(org.registration_note);
+  if (udyam) notes.push(`Udyam number ${udyam}; check it on udyamregistration.gov.in`);
   if (org.registration_note) notes.push(`Registration given: ${org.registration_note}`);
-  const already = svc.db.get(`SELECT 1 FROM approvals WHERE kind = 'org_verification' AND status = 'pending' AND payload LIKE ?`, `%${org.id}%`);
-  if (!already) requestApproval(svc, 'org_verification', `Verify business: ${org.name}`, notes.join('. ') || 'No documents given', { org_id: org.id }, 'verifier');
+  const already = svc.db.get<{ id: string }>(`SELECT id FROM approvals WHERE kind = 'org_verification' AND status = 'pending' AND payload LIKE ?`, `%${org.id}%`);
+  const id = already?.id ?? requestApproval(svc, 'org_verification', `Verify business: ${org.name}`, notes.join('. ') || 'No documents given', { org_id: org.id }, 'verifier');
+  if (lookup?.ok) {
+    await decideApproval(svc, id, true, 'agent:verifier', lookup.note);
+    return 'verified by GST lookup';
+  }
   return 'sent to approval queue';
 }
 
@@ -226,9 +250,10 @@ async function scheduler(svc: Services, task: Task) {
     const place = iv.interview_type === 'video' || iv.interview_type === 'phone'
       ? `the employer will share the ${iv.interview_type === 'phone' ? 'call' : 'video call'} link here`
       : [iv.org_area, iv.org_city].filter(Boolean).join(', ') || 'the employer will share the address here';
+    const details = iv.checkin_code ? `${place}. Your check-in code is ${iv.checkin_code}; tell it to the employer when you arrive` : place;
     const m = await svc.wa.send({
       phone: iv.phone, accountId: iv.candidate_account_id, kind: 'template', template: 'resumix_interview_details',
-      params: [iv.title, iv.org_name, place], buttonIds: [`iv:change:${iv.id}`],
+      params: [iv.title, iv.org_name, details], buttonIds: [`iv:change:${iv.id}`],
     });
     return `details ${m.status}`;
   }
@@ -361,7 +386,7 @@ export const AGENTS: AgentDef[] = [
   { name: 'chief_of_staff', title: 'Chief of Staff', department: 'Office of the founder', director: 'Founder', description: 'Writes the 8 AM brief: yesterday in numbers, approvals and alerts.', dailyActions: 5, dailyPaise: 2000, schedule: 'daily@8', run: chiefOfStaff },
   { name: 'screener', title: 'Screener', department: 'Hiring', director: 'Chief of Staff', description: 'Scores each applicant 0-100 with 3 reasons. Never sees photo, gender, age, religion, caste or marital status.', dailyActions: 5000, dailyPaise: 30000, run: screener },
   { name: 'job_checker', title: 'Job checker', department: 'Trust and safety', director: 'Chief of Staff', description: 'Holds posts that ask candidates for money, hide contact details or have odd pay. Waits for business verification.', dailyActions: 2000, dailyPaise: 5000, run: jobChecker },
-  { name: 'verifier', title: 'Business verifier', department: 'Trust and safety', director: 'Chief of Staff', description: 'Checks GSTIN format and sends each business to the founder to confirm.', dailyActions: 500, dailyPaise: 0, run: verifier },
+  { name: 'verifier', title: 'Business verifier', department: 'Trust and safety', director: 'Chief of Staff', description: 'Checks the GSTIN format and check digit, verifies matches from a GST lookup when one is set up, and sends the rest to the founder.', dailyActions: 500, dailyPaise: 0, run: verifier },
   { name: 'notifier', title: 'Notifier', department: 'Hiring', director: 'Chief of Staff', description: 'Tells employers about new applicants (batched) and candidates about results.', dailyActions: 10000, dailyPaise: 0, run: notifier },
   { name: 'scheduler', title: 'Interview scheduler', department: 'Hiring', director: 'Chief of Staff', description: 'Sends 3 interview reminders, nudges for results, returns credits after no-shows.', dailyActions: 10000, dailyPaise: 0, run: scheduler },
   { name: 'outreach_drafter', title: 'Outreach drafter', department: 'Growth', director: 'Chief of Staff', description: 'Drafts job alerts for candidates who opted in. Every send waits for the founder.', dailyActions: 500, dailyPaise: 0, run: outreachDrafter },

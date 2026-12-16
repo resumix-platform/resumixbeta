@@ -6,6 +6,7 @@ import { Wallet } from './domain/wallet.ts';
 import { WhatsApp } from './integrations/whatsapp.ts';
 import { Payments } from './integrations/razorpay.ts';
 import { type AiProvider, createAi } from './integrations/ai.ts';
+import type { KybProvider } from './integrations/kyb.ts';
 import { randomId } from './lib/crypto.ts';
 import { tooMany } from './lib/http.ts';
 
@@ -17,6 +18,8 @@ export type Services = {
   wa: WhatsApp;
   payments: Payments;
   ai: AiProvider;
+  /** Paid GST lookup. Null until the founder picks a vendor; then businesses that match verify without a person. */
+  kyb: KybProvider | null;
   track: (name: string, accountId?: string | null, props?: Record<string, unknown>) => void;
   alert: (level: 'info' | 'warn' | 'critical', source: string, message: string) => void;
   /** Fixed-window rate limit. Throws 429 when over. */
@@ -25,7 +28,7 @@ export type Services = {
   enqueue: (agent: string, taskKey: string, payload?: Record<string, unknown>, runAfter?: number) => void;
 };
 
-export function createServices(db: Db, cfg: Config, opts: { clock?: Clock; ai?: AiProvider; fetchImpl?: typeof fetch } = {}): Services {
+export function createServices(db: Db, cfg: Config, opts: { clock?: Clock; ai?: AiProvider; fetchImpl?: typeof fetch; kyb?: KybProvider | null } = {}): Services {
   const clock = opts.clock ?? systemClock;
   const wallet = new Wallet(db, clock);
   const wa = new WhatsApp(db, clock, cfg, opts.fetchImpl);
@@ -55,7 +58,7 @@ export function createServices(db: Db, cfg: Config, opts: { clock?: Clock; ai?: 
   wallet.onLow = (walletId) => enqueue('notifier', `low_credits:${walletId}:${istDayKey(clock.now())}`, { wallet_id: walletId });
 
   return {
-    db, cfg, clock, wallet, wa, payments, ai, alert, enqueue,
+    db, cfg, clock, wallet, wa, payments, ai, kyb: opts.kyb ?? null, alert, enqueue,
     track(name, accountId = null, props = {}) {
       db.run('INSERT INTO events (id, name, account_id, props, created_at) VALUES (?, ?, ?, ?, ?)', randomId('evt_'), name, accountId, JSON.stringify(props), clock.now());
     },

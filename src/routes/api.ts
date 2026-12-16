@@ -9,7 +9,7 @@ import {
 import { attachResume, ownCardView, publicCardView, updateCard, upsertOrg, orgFor, employerCardView } from '../domain/profiles.ts';
 import {
   addSlots, applicants, apply, book, createJob, draftJd, employerJobs, getAiInterview, getJob, inviteAiInterview, listSlots,
-  myApplications, quoteAction, recordOutcome, reject, searchJobs, shortlist, startPractice, submitAiInterview, unlockCard,
+  myApplications, quoteAction, recordOutcome, checkIn, reject, searchJobs, shortlist, startPractice, submitAiInterview, unlockCard,
   updateJobStatus, withdraw,
 } from '../domain/hiring.ts';
 import { PACKS, priceList, FREE_MONTHLY_QUOTA, GST_RATE } from '../domain/pricing.ts';
@@ -183,11 +183,15 @@ export function apiRoutes(r: Router<Services>) {
     if (!['hired', 'not_selected', 'no_show'].includes(b.outcome)) throw badRequest('invalid_outcome');
     return json(recordOutcome(ctx.env, await employer(ctx), ctx.params.id, b.outcome));
   });
+  r.post('/api/employer/interviews/:id/checkin', async (ctx) => {
+    const b = requireFields(await body(ctx), { code: 'string' });
+    return json(checkIn(ctx.env, await employer(ctx), ctx.params.id, b.code));
+  });
   r.get('/api/employer/interviews', async (ctx) => {
     const org = orgFor(ctx.env, await employer(ctx));
     return json({
       interviews: ctx.env.db.all(
-        `SELECT i.id, i.starts_at, i.status, i.outcome, j.title, c.fields, i.application_id FROM interviews i JOIN jobs j ON j.id = i.job_id
+        `SELECT i.id, i.starts_at, i.status, i.outcome, i.checked_in_at, j.title, c.fields, i.application_id FROM interviews i JOIN jobs j ON j.id = i.job_id
          JOIN applications ap ON ap.id = i.application_id JOIN cards c ON c.id = ap.card_id
          WHERE j.org_id = ? ORDER BY i.starts_at DESC LIMIT 100`, org.id,
       ).map((r: any) => ({ ...r, name: JSON.parse(r.fields || '{}').name?.split(' ')[0] ?? 'Candidate', fields: undefined })),

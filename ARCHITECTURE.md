@@ -104,6 +104,18 @@ until the founder turns them on.
 * Screener never receives photo, gender, age, date of birth, religion, caste or marital status.
 * **[decided] Employer verification by GSTIN or another business registration**; jobs stay in
   review until the organisation is verified.
+  **[16 Dec 2026]** The verifier also checks the GSTIN check digit (free) and reads a Udyam number
+  from the registration note. A paid GST lookup plugs in through `KybProvider`
+  (`src/integrations/kyb.ts`); with one set up, an active GSTIN whose name matches is verified
+  without the founder. No vendor is wired in yet.
+* **[16 Dec 2026] Interview check-in code.** Each booking gets a 4-digit code that goes to the
+  candidate with the interview details (never to the employer). The employer enters it on arrival
+  (`POST /api/employer/interviews/:id/checkin`, open 1 h before to 6 h after). A checked-in
+  interview cannot be marked no-show, so slot credits are kept only for real visits.
+* **[16 Dec 2026] WhatsApp prices (Meta India, from 1 Oct 2026):** marketing 87 paise, utility and
+  authentication 12, service replies free for 1,000 a month then 12. Result, shortlist, low-credit
+  and finish-screen notices are utility. Inside the 24-hour window, utility and marketing notices
+  go as free-form replies because templates are charged there.
 * Data export (`GET /api/me/export`) and delete (`DELETE /api/me`, ledger kept with personal data cut).
 * Consents table for showing the card to employers, marketing and calls.
 
