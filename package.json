@@ -12,7 +12,8 @@
     "start": "node --disable-warning=ExperimentalWarning src/server.ts",
     "seed": "node --disable-warning=ExperimentalWarning scripts/seed.ts",
     "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.ts\" && RESUMIX_TEST_DB=do node --disable-warning=ExperimentalWarning --test \"test/*.test.ts\"",
-    "cf:dev": "npx wrangler dev",
-    "cf:deploy": "npx wrangler deploy"
+    "embed": "node --disable-warning=ExperimentalWarning scripts/embed-assets.ts",
+    "cf:dev": "npm run embed && npx wrangler dev",
+    "cf:deploy": "npm run embed && npx wrangler deploy"
   }
 }

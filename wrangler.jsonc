@@ -3,15 +3,13 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "resumix",
+  "account_id": "9b6895bd97c57f20c761f122a39e2114",
   "main": "src/worker.ts",
+  // Keep resumix.resumix-in.workers.dev on as well as the custom domain.
+  "workers_dev": true,
   "compatibility_date": "2026-10-01",
   "compatibility_flags": ["nodejs_compat"],
-  "assets": {
-    "directory": "./public",
-    "binding": "ASSETS",
-    "run_worker_first": true,
-    "html_handling": "none"
-  },
+  // public/ is embedded in the code (src/assets.gen.ts, `npm run embed`), not uploaded as static assets.
   // One SQLite-backed Durable Object holds the whole database (works on the Workers Free plan).
   "durable_objects": {
     "bindings": [{ "name": "CORE", "class_name": "ResumixCore" }]
@@ -24,7 +22,9 @@
     "PRIVATE_BETA": "true",
     "AI_PROVIDER": "rules",
     "WHATSAPP_SEND_ENABLED": "false",
-    "BASE_URL": "https://resumix.YOUR-SUBDOMAIN.workers.dev"
+    "BASE_URL": "https://app.resumix.in"
   },
+  // app.resumix.in is a Worker custom domain; resumix.in and www stay on resumix-landing.
+  "routes": [{ "pattern": "app.resumix.in", "custom_domain": true }],
   "observability": { "enabled": true }
 }

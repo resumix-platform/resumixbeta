@@ -9,8 +9,8 @@ Each stage from 3 on needs the founder's yes first, because it sends real messag
 | # | Stage | What | Cost | Done when | Status |
 |---|---|---|---|---|---|
 | 0 | Pre-flight | `npm test` on both DB adapters, `npx wrangler deploy --dry-run` | ₹0 | all tests pass, bundle builds | done 22 Dec 2026 (83/83 twice, 314 KiB) |
-| 1 | Private beta on workers.dev | secrets, `wrangler deploy`, set `BASE_URL`, deploy again | ₹0 (Workers Free) | site opens behind the beta password, admin sign-in works, `/api/admin/readiness` loads | next |
-| 2 | `app.resumix.in` | custom domain on the Worker (resumix.in DNS must be on Cloudflare), `BASE_URL` to `https://app.resumix.in` | ₹0 | https://app.resumix.in serves the app | |
+| 1 | Private beta on workers.dev | secrets, `wrangler deploy`, set `BASE_URL`, deploy again | ₹0 (Workers Free) | site opens behind the beta password, admin sign-in works, `/api/admin/readiness` loads | deployed 22 Dec 2026 to https://resumix.resumix-in.workers.dev; admin number not set yet |
+| 2 | `app.resumix.in` | custom domain on the Worker (resumix.in DNS must be on Cloudflare), `BASE_URL` to `https://app.resumix.in` | ₹0 | https://app.resumix.in serves the app | blocked: app.resumix.in already has a DNS record; delete it in Cloudflare DNS, then `npm run cf:deploy` |
 | 3 | WhatsApp live | Meta Cloud API (or Vezly) keys as secrets, templates approved, webhook `/webhooks/whatsapp`, `WHATSAPP_SEND_ENABLED=true`, `WA_DAILY_CAP_INR` | Meta per-message fees | "Hi" from a personal phone gets a reply, sign-in codes arrive on WhatsApp | |
 | 4 | Payments live | Razorpay live keys, webhook `/webhooks/razorpay` | Razorpay fee per payment | ₹1 payment captured and refunded, `/api/admin/reconcile` empty | |
 | 5 | AI on (optional) | `ANTHROPIC_API_KEY` secret, `AI_PROVIDER=anthropic`, `AI_DAILY_CAP_INR` | per use | screening gives AI reasons, spend stays under the cap | |

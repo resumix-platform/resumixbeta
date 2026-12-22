@@ -9,9 +9,9 @@ import { createApp } from './app.ts';
 import { AGENTS } from './agents/team.ts';
 import { syncAgents, tick, TICK_MS } from './agents/runtime.ts';
 import { edgeHandler, stringVars } from './edge.ts';
+import { embeddedAsset } from './embedded-assets.ts';
 
 type Env = Record<string, unknown> & {
-  ASSETS: { fetch(input: Request | string): Promise<Response> };
   CORE: { idFromName(name: string): unknown; get(id: unknown): { fetch(req: Request): Promise<Response>; ensureAlarm(): Promise<void> } };
 };
 
@@ -52,7 +52,7 @@ const core = (env: Env) => env.CORE.get(env.CORE.idFromName('main'));
 export default {
   fetch(req: Request, env: Env) {
     return edgeHandler({
-      assets: (path) => env.ASSETS.fetch(new Request(new URL(path, 'https://assets.local'))),
+      assets: async (path) => embeddedAsset(path),
       core: (r) => core(env).fetch(r),
       vars: stringVars(env),
     })(req);

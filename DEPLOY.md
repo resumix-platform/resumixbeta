@@ -41,6 +41,12 @@ You need Node 22+ on your computer and the project folder (`resumix-app-beta.tar
 Optional: a custom domain such as `app.resumix.in`. If resumix.in's DNS is on Cloudflare, add it in
 the dashboard under Workers & Pages > resumix > Settings > Domains & Routes, then update `BASE_URL`.
 
+## Static files
+
+The pages in `public/` are built into the Worker code (`src/assets.gen.ts`) instead of being uploaded as
+Workers static assets. After changing anything in `public/`, run `npm run embed` (or deploy with
+`npm run cf:deploy`, which does it for you). A test fails if the two are out of step.
+
 ## Try it locally first (optional)
 
 ```bash
