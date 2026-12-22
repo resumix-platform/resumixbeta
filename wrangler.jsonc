@@ -1,0 +1,6 @@
+{
+  "name": "resumix-web",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-11",
+  "workers_dev": true
+}
